@@ -1,0 +1,544 @@
+/**
+ * @module three/SceneBuilder
+ * Constructs a complete, optimized Three.js scene graph directly from a zero-GLB
+ * `ParsedBlendScene` — with mesh/material deduplication, automatic `THREE.InstancedMesh`
+ * batching, Custom Properties on `userData.customProperties`, native `THREE.Skeleton`
+ * skinning, Shape Keys, Lights (`RectAreaLight` + punctual), Cameras + DoF metadata,
+ * and native `THREE.AnimationClip`s (zero `GLTFLoader`).
+ */
+import * as THREE from 'three';
+import { RectAreaLightUniformsLib } from 'three/examples/jsm/lights/RectAreaLightUniformsLib.js';
+import type {
+  ParsedArmature,
+  ParsedBlendScene,
+  ParsedCamera,
+  ParsedImage,
+  ParsedLight,
+  ParsedMaterial,
+  ParsedMesh,
+  ParsedSceneDescriptor,
+  SerializedCameraDof,
+} from '../core/types.js';
+import type { PlugBlendExtensionRegistry } from '../extensions/registry.js';
+import type { ResourceTracker } from '../performance/disposal.js';
+import { GeometryOptimizer } from './GeometryOptimizer.js';
+import { MaterialBuilder } from './MaterialBuilder.js';
+
+export interface SceneBuildOptions {
+  sceneIndex?: number;
+  aspect?: number;
+  autoInstance?: boolean;
+  autoInstanceThreshold?: number;
+  proceduralShaderTarget?: 'webgl' | 'tsl' | 'none';
+  maxAnisotropy?: number;
+  castShadows?: boolean;
+  extensions?: PlugBlendExtensionRegistry;
+}
+
+export interface BuiltBlendScene {
+  root: THREE.Group;
+  sceneDescriptor: ParsedSceneDescriptor;
+  sceneIndex: number;
+  objectsByName: Map<string, THREE.Object3D>;
+  objectsByNodeId: Map<number, THREE.Object3D>;
+  meshes: THREE.Mesh[];
+  materialsByName: Map<string, THREE.Material>;
+  cameras: THREE.Camera[];
+  cameraDofByName: Map<string, SerializedCameraDof>;
+  activeBlendCamera: THREE.Camera | null;
+  lights: THREE.Light[];
+  animations: THREE.AnimationClip[];
+  curvePaths: Map<string, { name: string; closed: boolean; points: THREE.Vector3[] }>;
+  instancedBatches: number;
+  uniqueGeometries: number;
+  proceduralMaterials: number;
+}
+
+let rectAreaLibInitialized = false;
+
+function computeVerticalFovDeg(cam: ParsedCamera, aspect: number): number {
+  const safeAspect = Math.max(0.1, aspect);
+  let sensorHeight: number;
+  if (cam.sensorFit === 1) {
+    sensorHeight = cam.sensorWidth / safeAspect;
+  } else if (cam.sensorFit === 2) {
+    sensorHeight = cam.sensorHeight;
+  } else {
+    sensorHeight = safeAspect >= 1 ? cam.sensorWidth / safeAspect : cam.sensorWidth;
+  }
+  const yfovRad = 2 * Math.atan(sensorHeight / (2 * Math.max(1, cam.lens)));
+  return THREE.MathUtils.radToDeg(yfovRad);
+}
+
+function applyLocalMatrix(obj: THREE.Object3D, matArr: Float32Array): void {
+  const m = new THREE.Matrix4().fromArray(matArr);
+  const pos = new THREE.Vector3();
+  const quat = new THREE.Quaternion();
+  const scl = new THREE.Vector3();
+  m.decompose(pos, quat, scl);
+  obj.position.copy(pos);
+  obj.quaternion.copy(quat);
+  obj.scale.copy(scl);
+  obj.updateMatrix();
+}
+
+function createThreeCamera(cam: ParsedCamera, aspect: number): THREE.Camera {
+  if (cam.type === 'orthographic') {
+    const halfW = cam.orthoScale * 0.5;
+    const halfH = halfW / Math.max(0.1, aspect);
+    const ortho = new THREE.OrthographicCamera(
+      -halfW,
+      halfW,
+      halfH,
+      -halfH,
+      cam.clipStart,
+      cam.clipEnd,
+    );
+    ortho.name = cam.name;
+    ortho.userData.blenderCamera = cam;
+    return ortho;
+  }
+  const persp = new THREE.PerspectiveCamera(
+    computeVerticalFovDeg(cam, aspect),
+    aspect,
+    cam.clipStart,
+    cam.clipEnd,
+  );
+  persp.name = cam.name;
+  persp.userData.blenderCamera = cam;
+  return persp;
+}
+
+function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light {
+  const color = new THREE.Color().setRGB(
+    light.color[0],
+    light.color[1],
+    light.color[2],
+    THREE.LinearSRGBColorSpace,
+  );
+
+  if (light.type === 'directional') {
+    const dir = new THREE.DirectionalLight(color, Math.min(3.5, light.intensity * 0.25));
+    dir.name = light.name;
+    dir.castShadow = castShadows;
+    dir.shadow.mapSize.set(1024, 1024);
+    dir.shadow.bias = -0.0004;
+    dir.userData.blenderEnergy = light.blenderEnergy;
+    // Three.js DirectionalLight aims from position -> target (default origin); place target along local -Z
+    dir.target.position.set(0, 0, -1);
+    dir.add(dir.target);
+    return dir;
+  }
+
+  if (light.type === 'spot') {
+    const outer = light.outerConeAngle ?? Math.PI / 4;
+    const inner = light.innerConeAngle ?? outer * 0.85;
+    const penumbra = outer > 1e-4 ? Math.max(0, Math.min(1, 1 - inner / outer)) : 0;
+    const spot = new THREE.SpotLight(color, light.intensity, light.range ?? 0, outer, penumbra, 2);
+    spot.name = light.name;
+    spot.castShadow = castShadows;
+    spot.shadow.mapSize.set(1024, 1024);
+    spot.target.position.set(0, 0, -1);
+    spot.add(spot.target);
+    return spot;
+  }
+
+  if (light.type === 'area') {
+    if (!rectAreaLibInitialized) {
+      RectAreaLightUniformsLib.init();
+      rectAreaLibInitialized = true;
+    }
+    const rect = new THREE.RectAreaLight(
+      color,
+      Math.max(0.01, light.intensity),
+      light.areaSize ?? 1,
+      light.areaSizeY ?? light.areaSize ?? 1,
+    );
+    rect.name = light.name;
+    return rect;
+  }
+
+  const pt = new THREE.PointLight(color, light.intensity, light.range ?? 0, 2);
+  pt.name = light.name;
+  pt.castShadow = castShadows;
+  return pt;
+}
+
+/**
+ * Directly builds a Three.js scene graph from a zero-GLB `ParsedBlendScene`.
+ */
+export async function buildThreeSceneFromParsed(
+  parsed: ParsedBlendScene,
+  tracker: ResourceTracker,
+  options: SceneBuildOptions = {},
+): Promise<BuiltBlendScene> {
+  const sceneIdx = Math.max(0, Math.min(parsed.scenes.length - 1, options.sceneIndex ?? parsed.activeSceneIndex));
+  const sceneDesc = parsed.scenes[sceneIdx];
+  const aspect = options.aspect ?? 16 / 9;
+  const castShadows = options.castShadows ?? true;
+
+  const imagesById = new Map<number, ParsedImage>(parsed.images.map((i) => [i.id, i]));
+  const materialsById = new Map<number, ParsedMaterial>(parsed.materials.map((m) => [m.id, m]));
+  const meshesById = new Map<number, ParsedMesh>(parsed.meshes.map((m) => [m.id, m]));
+  const camerasById = new Map<number, ParsedCamera>(parsed.cameras.map((c) => [c.id, c]));
+  const lightsById = new Map<number, ParsedLight>(parsed.lights.map((l) => [l.id, l]));
+  const armaturesById = new Map<number, ParsedArmature>(parsed.armatures.map((a) => [a.id, a]));
+
+  const geomOpt = new GeometryOptimizer(tracker);
+  const matBuilder = new MaterialBuilder(tracker, {
+    proceduralShaderTarget: options.proceduralShaderTarget ?? 'webgl',
+    maxAnisotropy: options.maxAnisotropy ?? 4,
+    extensions: options.extensions,
+    warnings: parsed.warnings,
+  });
+
+  const root = new THREE.Group();
+  root.name = sceneDesc.name;
+  root.userData.collections = sceneDesc.collections;
+  root.userData.customProperties = sceneDesc.customProperties;
+
+  // Determine nodes excluded from auto-instancing (animated targets, constraint owners/targets, physics objects)
+  const excludedNodeIds = new Set<number>();
+  const excludedNames = new Set<string>();
+  for (const clip of parsed.animations) {
+    for (const tr of clip.tracks) {
+      if (tr.targetNodeId >= 0) excludedNodeIds.add(tr.targetNodeId);
+      excludedNames.add(tr.targetName);
+    }
+  }
+  for (const c of sceneDesc.constraints) {
+    excludedNames.add(c.ownerObjectName);
+    if (c.targetObjectName) excludedNames.add(c.targetObjectName);
+  }
+  for (const rb of sceneDesc.rigidBodies) excludedNames.add(rb.objectName);
+  for (const pc of sceneDesc.pointCaches) excludedNames.add(pc.objectName);
+  for (const node of sceneDesc.nodes) {
+    if (excludedNames.has(node.name)) excludedNodeIds.add(node.id);
+  }
+
+  // Plan automatic InstancedMesh batching for repeated static objects
+  const autoInstPlan =
+    options.autoInstance !== false
+      ? geomOpt.planAutoInstancing(
+          sceneDesc.nodes,
+          meshesById,
+          excludedNodeIds,
+          options.autoInstanceThreshold ?? 2,
+        )
+      : { instancedNodeIds: new Set<number>(), groups: [] };
+
+  const objectsByNodeId = new Map<number, THREE.Object3D>();
+  const objectsByName = new Map<string, THREE.Object3D>();
+  const bonesByArmatureNodeId = new Map<number, THREE.Bone[]>();
+  const cameras: THREE.Camera[] = [];
+  const cameraDofByName = new Map<string, SerializedCameraDof>();
+  const lights: THREE.Light[] = [];
+  let activeBlendCamera: THREE.Camera | null = null;
+  let instancedBatches = 0;
+
+  // 1. Instantiate all non-auto-instanced scene nodes
+  for (const node of sceneDesc.nodes) {
+    if (autoInstPlan.instancedNodeIds.has(node.id)) continue;
+
+    let obj: THREE.Object3D;
+
+    if (node.cameraId !== null && camerasById.has(node.cameraId)) {
+      const camData = camerasById.get(node.cameraId)!;
+      const cam = createThreeCamera(camData, aspect);
+      cam.name = node.name;
+      cameras.push(cam);
+      cameraDofByName.set(node.name, camData.dof);
+      if (camData.name !== node.name) cameraDofByName.set(camData.name, camData.dof);
+      if (sceneDesc.activeCameraNodeId === node.id) activeBlendCamera = cam;
+      obj = cam;
+    } else if (node.lightId !== null && lightsById.has(node.lightId)) {
+      const lightData = lightsById.get(node.lightId)!;
+      const light = createThreeLight(lightData, castShadows);
+      light.name = node.name;
+      lights.push(light);
+      obj = light;
+    } else if (node.meshId !== null && meshesById.has(node.meshId)) {
+      const meshData = meshesById.get(node.meshId)!;
+      const builtPrims = geomOpt.getOrBuildMesh(meshData);
+      const isSkinned = Boolean(node.skin && meshData.hasSkinning);
+
+      if (builtPrims.length === 1) {
+        const bp = builtPrims[0];
+        const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
+        const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
+        const meshObj = isSkinned
+          ? new THREE.SkinnedMesh(bp.geometry, mat)
+          : new THREE.Mesh(bp.geometry, mat);
+        meshObj.name = node.name;
+        meshObj.castShadow = castShadows;
+        meshObj.receiveShadow = castShadows;
+        meshObj.frustumCulled = !isSkinned;
+        if (bp.morphTargetNames.length > 0) {
+          meshObj.updateMorphTargets();
+          meshObj.morphTargetInfluences = [...bp.morphTargetDefaults];
+          meshObj.morphTargetDictionary = Object.fromEntries(
+            bp.morphTargetNames.map((n, i) => [n, i]),
+          );
+        }
+        obj = meshObj;
+      } else {
+        const group = new THREE.Group();
+        group.name = node.name;
+        for (let pi = 0; pi < builtPrims.length; pi++) {
+          const bp = builtPrims[pi];
+          const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
+          const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
+          const primMesh = isSkinned
+            ? new THREE.SkinnedMesh(bp.geometry, mat)
+            : new THREE.Mesh(bp.geometry, mat);
+          primMesh.name = `${node.name}_prim${pi}`;
+          primMesh.castShadow = castShadows;
+          primMesh.receiveShadow = castShadows;
+          primMesh.frustumCulled = !isSkinned;
+          if (bp.morphTargetNames.length > 0) {
+            primMesh.updateMorphTargets();
+            primMesh.morphTargetInfluences = [...bp.morphTargetDefaults];
+            primMesh.morphTargetDictionary = Object.fromEntries(
+              bp.morphTargetNames.map((n, i) => [n, i]),
+            );
+          }
+          group.add(primMesh);
+        }
+        obj = group;
+      }
+    } else {
+      const grp = new THREE.Group();
+      grp.name = node.name;
+      obj = grp;
+    }
+
+    applyLocalMatrix(obj, node.localMatrixYUp);
+    obj.userData.blenderType = node.blenderType;
+    obj.userData.collections = node.collections;
+    obj.userData.modifiers = node.modifiers;
+    obj.userData.customProperties = node.customProperties;
+    obj.userData.visibleViewport = node.visibleViewport;
+    obj.userData.visibleRender = node.visibleRender;
+    obj.userData.name = node.name;
+
+    // Build Armature THREE.Bone hierarchy under armature nodes
+    if (node.armatureId !== null && armaturesById.has(node.armatureId)) {
+      const armData = armaturesById.get(node.armatureId)!;
+      const bones: THREE.Bone[] = armData.bones.map((b) => {
+        const bone = new THREE.Bone();
+        bone.name = b.name;
+        applyLocalMatrix(bone, b.localMatrixYUp);
+        objectsByName.set(b.name, bone);
+        return bone;
+      });
+      armData.bones.forEach((b, i) => {
+        if (b.parentIndex >= 0 && bones[b.parentIndex]) {
+          bones[b.parentIndex].add(bones[i]);
+        } else {
+          obj.add(bones[i]);
+        }
+      });
+      bonesByArmatureNodeId.set(node.id, bones);
+    }
+
+    objectsByNodeId.set(node.id, obj);
+    objectsByName.set(node.name, obj);
+  }
+
+  // 2. Wire parent -> child hierarchy
+  for (const node of sceneDesc.nodes) {
+    const obj = objectsByNodeId.get(node.id);
+    if (!obj) continue;
+    const parentObj = node.parentId >= 0 ? objectsByNodeId.get(node.parentId) : undefined;
+    if (parentObj) parentObj.add(obj);
+    else root.add(obj);
+  }
+
+  // 3. Emit automatic InstancedMesh batches for repeated static objects
+  const tmpM4 = new THREE.Matrix4();
+  for (const group of autoInstPlan.groups) {
+    const meshData = meshesById.get(group.meshId);
+    if (!meshData) continue;
+    const builtPrims = geomOpt.getOrBuildMesh(meshData);
+    const bp = builtPrims[group.primitiveIndex];
+    if (!bp) continue;
+    const mat = await matBuilder.getOrBuildMaterial(group.materialId, materialsById, imagesById);
+    const inst = new THREE.InstancedMesh(bp.geometry, mat, group.nodes.length);
+    inst.name = `${meshData.name}_Instanced_${instancedBatches}`;
+    inst.castShadow = castShadows;
+    inst.receiveShadow = castShadows;
+    inst.frustumCulled = true;
+    inst.userData.blenderType = 'AUTO_INSTANCED_MESH';
+    inst.userData.instanceNames = group.nodes.map((n) => n.name);
+
+    for (let i = 0; i < group.nodes.length; i++) {
+      tmpM4.fromArray(group.nodes[i].localMatrixYUp);
+      inst.setMatrixAt(i, tmpM4);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+
+    const parentObj = group.parentId >= 0 ? objectsByNodeId.get(group.parentId) : undefined;
+    if (parentObj) parentObj.add(inst);
+    else root.add(inst);
+
+    for (const n of group.nodes) {
+      if (!objectsByName.has(n.name)) objectsByName.set(n.name, inst);
+    }
+    tracker.trackCallback(() => inst.dispose());
+    instancedBatches++;
+  }
+
+  // 4. Emit Geometry Nodes InstancedMesh batches
+  for (const batch of sceneDesc.geoNodesBatches) {
+    const meshData = meshesById.get(batch.meshId);
+    if (!meshData) continue;
+    const builtPrims = geomOpt.getOrBuildMesh(meshData);
+    for (let pi = 0; pi < builtPrims.length; pi++) {
+      const bp = builtPrims[pi];
+      const matId = batch.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
+      const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
+      const inst = new THREE.InstancedMesh(bp.geometry, mat, batch.count);
+      inst.name = `${batch.sourceObjectName}_${batch.nodeGroupName}_GeoInst_${pi}`;
+      inst.castShadow = castShadows;
+      inst.receiveShadow = castShadows;
+      inst.frustumCulled = true;
+      inst.userData.blenderType = 'GEONODES_INSTANCED_MESH';
+
+      for (let i = 0; i < batch.count; i++) {
+        tmpM4.fromArray(batch.matricesYUp, i * 16);
+        inst.setMatrixAt(i, tmpM4);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      root.add(inst);
+      tracker.trackCallback(() => inst.dispose());
+      instancedBatches++;
+    }
+  }
+
+  // 5. Bind THREE.Skeleton onto SkinnedMeshes
+  root.updateMatrixWorld(true);
+  for (const node of sceneDesc.nodes) {
+    if (!node.skin) continue;
+    const obj = objectsByNodeId.get(node.id);
+    const bones = bonesByArmatureNodeId.get(node.skin.armatureNodeId);
+    if (!obj || !bones || bones.length === 0) continue;
+
+    const boneInverses: THREE.Matrix4[] = [];
+    for (let i = 0; i < bones.length; i++) {
+      boneInverses.push(new THREE.Matrix4().fromArray(node.skin.inverseBindMatrices, i * 16));
+    }
+    const skeleton = new THREE.Skeleton(bones, boneInverses);
+    const bindSkinned = (m: THREE.Object3D) => {
+      if (m instanceof THREE.SkinnedMesh) {
+        m.bind(skeleton);
+      }
+    };
+    bindSkinned(obj);
+    obj.traverse(bindSkinned);
+  }
+
+  // 6. Build Native Three.js AnimationClips directly from ParsedAnimationTracks (ZERO glTF!)
+  const animations: THREE.AnimationClip[] = [];
+  for (const clip of parsed.animations) {
+    const kfTracks: THREE.KeyframeTrack[] = [];
+
+    for (const tr of clip.tracks) {
+      const targetObj =
+        tr.targetType === 'bone' && tr.boneName
+          ? objectsByName.get(tr.boneName)
+          : (tr.targetNodeId >= 0 ? objectsByNodeId.get(tr.targetNodeId) : undefined) ??
+            objectsByName.get(tr.targetName);
+      if (!targetObj) continue;
+
+      const interp =
+        tr.interpolation === 'STEP' ? THREE.InterpolateDiscrete : THREE.InterpolateLinear;
+
+      if (tr.property === 'translation') {
+        const track = new THREE.VectorKeyframeTrack(
+          `${targetObj.uuid}.position`,
+          Array.from(tr.times),
+          Array.from(tr.values),
+          interp,
+        );
+        kfTracks.push(track);
+      } else if (tr.property === 'rotation') {
+        const track = new THREE.QuaternionKeyframeTrack(
+          `${targetObj.uuid}.quaternion`,
+          Array.from(tr.times),
+          Array.from(tr.values),
+          interp,
+        );
+        kfTracks.push(track);
+      } else if (tr.property === 'scale') {
+        const track = new THREE.VectorKeyframeTrack(
+          `${targetObj.uuid}.scale`,
+          Array.from(tr.times),
+          Array.from(tr.values),
+          interp,
+        );
+        kfTracks.push(track);
+      } else if (tr.property === 'weights') {
+        const meshTargets: THREE.Mesh[] = [];
+        if (targetObj instanceof THREE.Mesh && targetObj.morphTargetInfluences) {
+          meshTargets.push(targetObj);
+        } else {
+          targetObj.traverse((child) => {
+            if (child instanceof THREE.Mesh && child.morphTargetInfluences) {
+              meshTargets.push(child);
+            }
+          });
+        }
+        for (const m of meshTargets) {
+          kfTracks.push(
+            new THREE.NumberKeyframeTrack(
+              `${m.uuid}.morphTargetInfluences`,
+              Array.from(tr.times),
+              Array.from(tr.values),
+              interp,
+            ),
+          );
+        }
+      }
+    }
+
+    if (kfTracks.length > 0) {
+      animations.push(new THREE.AnimationClip(clip.name, clip.duration, kfTracks));
+    }
+  }
+
+  // 7. Convert CurvePaths into THREE.Vector3[] polylines
+  const curvePaths = new Map<string, { name: string; closed: boolean; points: THREE.Vector3[] }>();
+  for (const cp of sceneDesc.curvePaths) {
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i + 2 < cp.pointsYUp.length; i += 3) {
+      pts.push(new THREE.Vector3(cp.pointsYUp[i], cp.pointsYUp[i + 1], cp.pointsYUp[i + 2]));
+    }
+    curvePaths.set(cp.objectName, { name: cp.name, closed: cp.closed, points: pts });
+  }
+
+  const meshes: THREE.Mesh[] = [];
+  root.traverse((child) => {
+    if (child instanceof THREE.Mesh) meshes.push(child);
+  });
+
+  return {
+    root,
+    sceneDescriptor: sceneDesc,
+    sceneIndex: sceneIdx,
+    objectsByName,
+    objectsByNodeId,
+    meshes,
+    materialsByName: matBuilder.getBuiltMaterials(),
+    cameras,
+    cameraDofByName,
+    activeBlendCamera,
+    lights,
+    animations,
+    curvePaths,
+    instancedBatches,
+    uniqueGeometries: geomOpt.uniqueGeometryCount,
+    proceduralMaterials: matBuilder.proceduralCount,
+  };
+}

@@ -1,0 +1,282 @@
+import { readBlockStruct, readPointerStruct } from './sdna.js';
+import type {
+  BlendFile,
+  BlendImageData,
+  BlendSkySettings,
+  BlendWorldBranch,
+  BlendWorldData,
+} from '../core/types.js';
+
+interface WorldSocket {
+  addr: bigint;
+  name: string;
+  identifier: string;
+  type: number;
+  floatVal: number | null;
+  vecVal: [number, number, number] | null;
+  rgbaVal: [number, number, number, number] | null;
+}
+
+interface WorldNode {
+  addr: bigint;
+  idname: string;
+  idPtr: bigint;
+  storagePtr: bigint;
+  inputs: WorldSocket[];
+  outputs: WorldSocket[];
+}
+
+const SKY_MODEL_NAMES: Record<number, BlendSkySettings['model']> = {
+  0: 'PREETHAM',
+  1: 'HOSEK_WILKIE',
+  2: 'NISHITA',
+};
+
+function readSocketList(
+  file: BlendFile,
+  nodeReader: NonNullable<ReturnType<typeof readBlockStruct>>,
+  field: 'inputs' | 'outputs',
+  offsetMap: Map<number, bigint>,
+): WorldSocket[] {
+  const out: WorldSocket[] = [];
+  for (const sr of nodeReader.listBase(field, 'bNodeSocket')) {
+    const addr = offsetMap.get(sr.baseOffset);
+    if (!addr) continue;
+    const stype = sr.int('type', -1);
+    const dv = sr.ptr('default_value');
+    let floatVal: number | null = null;
+    let vecVal: [number, number, number] | null = null;
+    let rgbaVal: [number, number, number, number] | null = null;
+    if (dv !== 0n) {
+      if (stype === 0) {
+        floatVal = readPointerStruct(file, dv, 'bNodeSocketValueFloat')?.float('value', 0) ?? null;
+      } else if (stype === 1) {
+        const arr = readPointerStruct(file, dv, 'bNodeSocketValueVector')?.floatArray('value') ?? [];
+        if (arr.length >= 3) vecVal = [arr[0], arr[1], arr[2]];
+      } else if (stype === 2) {
+        const arr = readPointerStruct(file, dv, 'bNodeSocketValueRGBA')?.floatArray('value') ?? [];
+        if (arr.length >= 4) rgbaVal = [arr[0], arr[1], arr[2], arr[3]];
+      }
+    }
+    out.push({
+      addr,
+      name: sr.string('name'),
+      identifier: sr.string('identifier'),
+      type: stype,
+      floatVal,
+      vecVal,
+      rgbaVal,
+    });
+  }
+  return out;
+}
+
+/**
+ * Extracts all `WO` (World) blocks, evaluating `ShaderNodeOutputWorld`, `ShaderNodeBackground`,
+ * `ShaderNodeTexEnvironment` (+ `ShaderNodeMapping` rotation), `ShaderNodeTexSky` (Nishita/Preetham/Hosek-Wilkie),
+ * and `ShaderNodeLightPath` (`Is Camera Ray`) splits into separate lighting environment & camera background.
+ */
+export function extractWorlds(
+  file: BlendFile,
+  images: Map<bigint, BlendImageData>,
+): Map<bigint, BlendWorldData> {
+  const worlds = new Map<bigint, BlendWorldData>();
+  const worldBlocks = file.blocksByCode.get('WO') ?? [];
+  if (worldBlocks.length === 0) return worlds;
+
+  const offsetMap = new Map<number, bigint>();
+  for (const blk of file.blocks) offsetMap.set(blk.dataOffset, blk.oldAddress);
+
+  for (const block of worldBlocks) {
+    const wo = readBlockStruct(file, block);
+    if (!wo) continue;
+
+    const name = wo.idName(true) || `World_${block.oldAddress.toString(16)}`;
+    const horizonColor: [number, number, number] = [
+      Math.max(0, wo.float('horr', 0.05)),
+      Math.max(0, wo.float('horg', 0.05)),
+      Math.max(0, wo.float('horb', 0.05)),
+    ];
+    const useNodes = wo.int('use_nodes', 0) !== 0;
+
+    let environment: BlendWorldBranch = {
+      kind: 'solid',
+      color: [...horizonColor],
+      strength: 1.0,
+    };
+    let cameraBackground: BlendWorldBranch | null = null;
+    let hasLightPathSplit = false;
+
+    const ntAddr = wo.ptr('nodetree');
+    if (useNodes && ntAddr !== 0n) {
+      const nt = readPointerStruct(file, ntAddr, 'bNodeTree');
+      if (nt) {
+        const nodes = new Map<bigint, WorldNode>();
+        for (const nr of nt.listBase('nodes', 'bNode')) {
+          const addr = offsetMap.get(nr.baseOffset);
+          if (!addr) continue;
+          nodes.set(addr, {
+            addr,
+            idname: nr.string('idname'),
+            idPtr: nr.ptr('id'),
+            storagePtr: nr.ptr('storage'),
+            inputs: readSocketList(file, nr, 'inputs', offsetMap),
+            outputs: readSocketList(file, nr, 'outputs', offsetMap),
+          });
+        }
+
+        const linkByTo = new Map<bigint, { fromNode: bigint; fromSock: bigint }>();
+        for (const lr of nt.listBase('links', 'bNodeLink')) {
+          const fn = lr.ptr('fromnode');
+          const fs = lr.ptr('fromsock');
+          const ts = lr.ptr('tosock');
+          if (fn !== 0n && ts !== 0n) linkByTo.set(ts, { fromNode: fn, fromSock: fs });
+        }
+
+        const evalMappingRotation = (vecSock: WorldSocket | undefined): [number, number, number] | undefined => {
+          if (!vecSock) return undefined;
+          const lk = linkByTo.get(vecSock.addr);
+          if (!lk) return undefined;
+          const src = nodes.get(lk.fromNode);
+          if (!src || src.idname !== 'ShaderNodeMapping') return undefined;
+          // Socket-driven (Blender 2.81+)
+          const rotSock = src.inputs.find((s) => s.name === 'Rotation');
+          if (rotSock?.vecVal) return [...rotSock.vecVal];
+          // Legacy TexMapping storage
+          if (src.storagePtr !== 0n) {
+            const tm = readPointerStruct(file, src.storagePtr, 'TexMapping');
+            const rot = tm?.floatArray('rot') ?? [];
+            if (rot.length >= 3) return [rot[0], rot[1], rot[2]];
+          }
+          return undefined;
+        };
+
+        const evalBackgroundNode = (nodeAddr: bigint, depth = 0): BlendWorldBranch => {
+          if (depth > 8) return { kind: 'solid', color: [...horizonColor], strength: 1.0 };
+          const node = nodes.get(nodeAddr);
+          if (!node) return { kind: 'solid', color: [...horizonColor], strength: 1.0 };
+
+          if (node.idname === 'ShaderNodeBackground' || node.idname === 'ShaderNodeEmission') {
+            const colorSock = node.inputs.find((s) => s.name === 'Color');
+            const strengthSock = node.inputs.find((s) => s.name === 'Strength');
+            const strength = Math.max(0, strengthSock?.floatVal ?? 1.0);
+            const fallbackColor: [number, number, number] = colorSock?.rgbaVal
+              ? [colorSock.rgbaVal[0], colorSock.rgbaVal[1], colorSock.rgbaVal[2]]
+              : [...horizonColor];
+
+            const colorLink = colorSock ? linkByTo.get(colorSock.addr) : undefined;
+            const colorSrc = colorLink ? nodes.get(colorLink.fromNode) : undefined;
+
+            if (colorSrc?.idname === 'ShaderNodeTexEnvironment') {
+              const img = colorSrc.idPtr !== 0n ? images.get(colorSrc.idPtr) : undefined;
+              const rot = evalMappingRotation(colorSrc.inputs.find((s) => s.name === 'Vector'));
+              return {
+                kind: 'environment',
+                color: fallbackColor,
+                strength,
+                imageAddress: img?.address ?? null,
+                imageName: img?.name,
+                imagePath: img?.filepath,
+                rotationEuler: rot,
+              };
+            }
+
+            if (colorSrc?.idname === 'ShaderNodeTexSky') {
+              const skyStor =
+                colorSrc.storagePtr !== 0n
+                  ? readPointerStruct(file, colorSrc.storagePtr, 'NodeTexSky')
+                  : null;
+              const modelCode = skyStor?.int('sky_model', 2) ?? 2;
+              const dirArr = skyStor?.floatArray('sun_direction') ?? [];
+              const sunElevation = skyStor?.float('sun_elevation', 0.2618) ?? 0.2618; // ~15 deg
+              const sunRotation = skyStor?.float('sun_rotation', 0) ?? 0;
+              const sunDirection: [number, number, number] =
+                dirArr.length >= 3 && Math.hypot(dirArr[0], dirArr[1], dirArr[2]) > 1e-4
+                  ? [dirArr[0], dirArr[1], dirArr[2]]
+                  : [
+                      Math.cos(sunElevation) * Math.sin(sunRotation),
+                      Math.cos(sunElevation) * Math.cos(sunRotation),
+                      Math.sin(sunElevation),
+                    ];
+              return {
+                kind: 'sky',
+                color: fallbackColor,
+                strength,
+                sky: {
+                  model: SKY_MODEL_NAMES[modelCode] ?? 'NISHITA',
+                  sunDirection,
+                  sunElevation,
+                  sunRotation,
+                  sunIntensity: skyStor?.float('sun_intensity', 1.0) ?? 1.0,
+                  altitude: skyStor?.float('altitude', 0) ?? 0,
+                  airDensity: skyStor?.float('air_density', 1.0) ?? 1.0,
+                  dustDensity: skyStor?.float('dust_density', 1.0) ?? 1.0,
+                  ozoneDensity: skyStor?.float('ozone_density', 1.0) ?? 1.0,
+                  turbidity: skyStor?.float('turbidity', 2.2) ?? 2.2,
+                  groundAlbedo: skyStor?.float('ground_albedo', 0.3) ?? 0.3,
+                  sunDisc: (skyStor?.int('sun_disc', 1) ?? 1) !== 0,
+                },
+              };
+            }
+
+            return {
+              kind: 'solid',
+              color: fallbackColor,
+              strength,
+            };
+          }
+
+          if (node.idname === 'ShaderNodeMixShader') {
+            const facSock = node.inputs.find((s) => s.name === 'Fac');
+            const shaderInputs = node.inputs.filter((s) => s.type === 3 || s.name === 'Shader');
+            const s1 = shaderInputs[0] ? linkByTo.get(shaderInputs[0].addr) : undefined;
+            const s2 = shaderInputs[1] ? linkByTo.get(shaderInputs[1].addr) : undefined;
+
+            // Detect Light Path -> Is Camera Ray split!
+            const facLink = facSock ? linkByTo.get(facSock.addr) : undefined;
+            if (facLink) {
+              const facNode = nodes.get(facLink.fromNode);
+              const facOutSock = facNode?.outputs.find((o) => o.addr === facLink.fromSock);
+              if (
+                facNode?.idname === 'ShaderNodeLightPath' &&
+                (facOutSock?.name === 'Is Camera Ray' || facOutSock?.identifier === 'Is Camera Ray')
+              ) {
+                hasLightPathSplit = true;
+                // Fac=0 -> lighting rays (Shader 1); Fac=1 -> camera rays (Shader 2)
+                const envBranch = s1 ? evalBackgroundNode(s1.fromNode, depth + 1) : environment;
+                const camBranch = s2 ? evalBackgroundNode(s2.fromNode, depth + 1) : null;
+                cameraBackground = camBranch;
+                return envBranch;
+              }
+            }
+
+            const fac = facSock?.floatVal ?? 0.5;
+            const chosen = fac >= 0.5 && s2 ? s2 : s1 ?? s2;
+            if (chosen) return evalBackgroundNode(chosen.fromNode, depth + 1);
+          }
+
+          return { kind: 'solid', color: [...horizonColor], strength: 1.0 };
+        };
+
+        const output = Array.from(nodes.values()).find((n) => n.idname === 'ShaderNodeOutputWorld');
+        const surfSock = output?.inputs.find((s) => s.name === 'Surface');
+        const surfLink = surfSock ? linkByTo.get(surfSock.addr) : undefined;
+        if (surfLink) {
+          environment = evalBackgroundNode(surfLink.fromNode, 0);
+        }
+      }
+    }
+
+    worlds.set(block.oldAddress, {
+      name,
+      address: block.oldAddress,
+      useNodes,
+      horizonColor,
+      environment,
+      cameraBackground,
+      hasLightPathSplit,
+    });
+  }
+
+  return worlds;
+}

@@ -1,0 +1,27 @@
+/**
+ * @module core/index
+ * Public engine-agnostic entry point (`plugblend/core`).
+ * Contains ZERO Three.js imports so Babylon.js, PlayCanvas, or custom WebGL/WebGPU
+ * renderers can consume PlugBlend's native `.blend` AST directly.
+ */
+export {
+  BlendWorkerParser,
+  type BlendWorkerParseMeta,
+  type BlendWorkerParseResult,
+} from './BlendWorkerParser.js';
+export { EventEmitter, type EventHandler } from './EventEmitter.js';
+export { parseBlend, parseBlendFile } from './parseBlend.js';
+export type * from './types.js';
+
+export {
+  decompressBlend,
+  decompressBlendAsync,
+  detectBlendCompression,
+  type DecompressOptions,
+  type DecompressResult,
+} from '../parser/decompress.js';
+export { parseBlendHeader } from '../parser/header.js';
+export { collectTransferables, detachCompact } from '../parser/transferable.js';
+
+export * from '../extensions/index.js';
+export * from '../utils/index.js';

@@ -1,0 +1,1117 @@
+/**
+ * @module core/types
+ * Engine-agnostic TypeScript AST & schema for PlugBlend (`plugblend/core`):
+ * 1. Low-level `.blend` binary, compression & DNA1 structures
+ * 2. Internal extracted Blender datablocks (including Custom Properties)
+ * 3. Zero-GLB Transferable `ParsedBlendScene` AST (zero Three.js dependency)
+ * 4. Parser, Worker, Feature Toggle & Performance configuration types
+ */
+import type { PlugBlendExtensionRegistry } from '../extensions/registry.js';
+
+/** Recursive JSON-serializable / structured-cloneable value extracted from Blender `IDProperty` custom properties. */
+export type BlendCustomPropertyValue =
+  | string
+  | number
+  | boolean
+  | null
+  | BlendCustomPropertyValue[]
+  | { [key: string]: BlendCustomPropertyValue };
+
+/** Map of Blender Custom Property names (`ID.properties`) to decoded values. */
+export type BlendCustomProperties = Record<string, BlendCustomPropertyValue>;
+
+/** Unified feature identifiers toggleable at init or runtime on `PlugBlendScene`. */
+export type PlugBlendFeature =
+  | 'lighting'
+  | 'shadows'
+  | 'postProcessing'
+  | 'animations'
+  | 'scrollSync'
+  | 'physics'
+  | 'orbitControls'
+  | 'autoResize'
+  | 'debugHUD';
+
+/** Complete feature flag map for `PlugBlendScene`. */
+export type FeatureFlags = Record<PlugBlendFeature, boolean>;
+
+/** Pluggable decompressor callback for custom Gzip or Zstandard WASM/native decoders. */
+export type BlendDecompressorHook = (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>;
+
+/** Supported input sources for `BlendWorkerParser`, `BlendLoader`, and `PlugBlendScene.load()`. */
+export type BlendSource = string | URL | ArrayBuffer | Uint8Array | File | Blob;
+
+// ---------------------------------------------------------------------------
+// 1. Low-Level .blend Binary & SDNA Types
+// ---------------------------------------------------------------------------
+
+export type BlendCompression = 'none' | 'gzip' | 'zstd';
+
+export interface BlendHeader {
+  format: 'legacy' | 'modern';
+  headerSize: number;
+  pointerSize: 4 | 8;
+  endianness: 'little' | 'big';
+  formatVersion: number;
+  version: string;
+  versionNumber: number;
+  isLargeBHead: boolean;
+  compression: BlendCompression;
+}
+
+export interface BlendBlock {
+  code: string;
+  size: number;
+  oldAddress: bigint;
+  /** Address of the owning non-DATA ID block (critical for Blender 5.0+ address reuse). */
+  ownerAddress: bigint;
+  sdnaIndex: number;
+  count: number;
+  dataOffset: number;
+}
+
+export interface DnaField {
+  name: string;
+  rawName: string;
+  type: string;
+  typeIndex: number;
+  isPointer: boolean;
+  dimensions: number[];
+  arrayLength: number;
+  elementSize: number;
+  size: number;
+  offset: number;
+}
+
+export interface DnaStruct {
+  index: number;
+  name: string;
+  size: number;
+  fields: DnaField[];
+  fieldMap: Map<string, DnaField>;
+}
+
+export interface SdnaTable {
+  names: string[];
+  types: string[];
+  typeLengths: number[];
+  structs: DnaStruct[];
+  structsByName: Map<string, DnaStruct>;
+}
+
+export interface BlendFile {
+  bytes: Uint8Array;
+  view: DataView;
+  header: BlendHeader;
+  blocks: BlendBlock[];
+  blockByAddress: Map<bigint, BlendBlock>;
+  localBlocksByOwner: Map<bigint, Map<bigint, BlendBlock>>;
+  blocksByCode: Map<string, BlendBlock[]>;
+  dna: SdnaTable;
+}
+
+export type BlendWarningCode =
+  | 'MISSING_EXTERNAL_TEXTURE'
+  | 'UNAPPLIED_MODIFIER'
+  | 'UNSUPPORTED_OBJECT_TYPE'
+  | 'UNSUPPORTED_NODE'
+  | 'EMPTY_MESH'
+  | 'INVALID_POINTER'
+  | 'IMAGE_FORMAT_UNSUPPORTED'
+  | 'MODIFIER_FALLBACK'
+  | 'WORKER_FALLBACK';
+
+export interface BlendWarning {
+  code: BlendWarningCode;
+  message: string;
+  objectName?: string;
+  materialName?: string;
+  imagePath?: string;
+  modifierType?: string;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Internal Extracted Blender Datablock Types
+// ---------------------------------------------------------------------------
+
+export interface BlendMorphTarget {
+  name: string;
+  weight: number;
+  positionDeltas: Float32Array;
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export interface BlendPrimitive {
+  materialSlot: number;
+  positions: Float32Array;
+  normals: Float32Array;
+  uvs: Float32Array | null;
+  colors: Uint8Array | null;
+  joints: Uint16Array | null;
+  weights: Float32Array | null;
+  morphTargets: BlendMorphTarget[];
+  indices: Uint16Array | Uint32Array;
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export interface BlendShapeKeyInfo {
+  name: string;
+  value: number;
+  sliderMin: number;
+  sliderMax: number;
+  relative: boolean;
+  positionsBlender: Float32Array;
+}
+
+export interface BlendDeformWeightEntry {
+  groupIndex: number;
+  weight: number;
+}
+
+export interface RawMeshData {
+  name: string;
+  address: bigint;
+  layout: 'legacy-mvert' | 'modern-soa';
+  totVert: number;
+  totLoop: number;
+  totPoly: number;
+  positionsBlender: Float32Array;
+  legacyNormalsBlender: Float32Array | null;
+  loopVerts: Int32Array;
+  polyLoopStarts: Int32Array;
+  polyLoopCounts: Int32Array;
+  polyMatIndex: Int16Array;
+  polySmooth: Uint8Array;
+  loopUVsBlender: Float32Array | null;
+  loopColors: Uint8Array | null;
+  deformWeights: BlendDeformWeightEntry[][] | null;
+  shapeKeys: BlendShapeKeyInfo[];
+  materialSlots: (bigint | null)[];
+  keyAddress: bigint;
+}
+
+export interface BlendMeshData {
+  name: string;
+  address: bigint;
+  primitives: BlendPrimitive[];
+  vertexCount: number;
+  polygonCount: number;
+  triangleCount: number;
+  hasUVs: boolean;
+  hasVertexColors: boolean;
+  hasSkinning: boolean;
+  shapeKeyNames: string[];
+  shapeKeyDefaults: number[];
+  layout: 'legacy-mvert' | 'modern-soa';
+  materialSlots: (bigint | null)[];
+  keyAddress: bigint;
+}
+
+export interface BlendImageData {
+  name: string;
+  address: bigint;
+  filepath: string;
+  packed: boolean;
+  mimeType: string | null;
+  colorspace: string;
+  isHdr: boolean;
+  bytes: Uint8Array | null;
+}
+
+export interface TextureTransform2D {
+  offset: [number, number];
+  rotation: number;
+  scale: [number, number];
+}
+
+export interface ColorRampStop {
+  position: number;
+  color: [number, number, number, number];
+}
+
+export interface ProceduralNodeSocketIR {
+  name: string;
+  identifier: string;
+  type: 'float' | 'vector' | 'rgba' | 'shader' | 'int' | 'boolean' | 'unknown';
+  defaultValue: number | number[] | boolean | null;
+}
+
+export interface ProceduralNodeIR {
+  id: string;
+  idname: string;
+  name: string;
+  custom1: number;
+  custom2: number;
+  imageName?: string;
+  imageAddress?: string;
+  colorRamp?: {
+    interpolation: number;
+    stops: ColorRampStop[];
+  };
+  texMapping?: {
+    loc: [number, number, number];
+    rot: [number, number, number];
+    scale: [number, number, number];
+    type: number;
+  };
+  noiseDimensions?: number;
+  voronoiFeature?: number;
+  voronoiDistance?: number;
+  waveType?: number;
+  waveProfile?: number;
+  inputs: ProceduralNodeSocketIR[];
+  outputs: ProceduralNodeSocketIR[];
+}
+
+export interface ProceduralLinkIR {
+  fromNode: string;
+  fromSocket: string;
+  toNode: string;
+  toSocket: string;
+}
+
+export interface ProceduralShaderIR {
+  materialName: string;
+  isProcedural: boolean;
+  outputNodeId: string | null;
+  nodes: ProceduralNodeIR[];
+  links: ProceduralLinkIR[];
+}
+
+export interface BlendMaterialData {
+  name: string;
+  address: bigint;
+  useNodes: boolean;
+  baseColorFactor: [number, number, number, number];
+  metallicFactor: number;
+  roughnessFactor: number;
+  emissiveFactor: [number, number, number];
+  emissiveStrength: number;
+  alphaMode: 'OPAQUE' | 'MASK' | 'BLEND';
+  alphaCutoff: number;
+  doubleSided: boolean;
+  transmissionFactor: number;
+  ior: number;
+  clearcoatFactor: number;
+  clearcoatRoughness: number;
+  specularFactor: number;
+  baseColorTexture: bigint | null;
+  baseColorTransform: TextureTransform2D | null;
+  normalTexture: bigint | null;
+  normalScale: number;
+  metallicTexture: bigint | null;
+  roughnessTexture: bigint | null;
+  occlusionTexture: bigint | null;
+  occlusionStrength: number;
+  emissiveTexture: bigint | null;
+  nodeTypes: string[];
+  missingExternalTextures: string[];
+  proceduralShader: ProceduralShaderIR | null;
+}
+
+export interface BlendCameraDofSettings {
+  enabled: boolean;
+  focusDistance: number;
+  focusObjectAddress: bigint;
+  focusObjectName: string | null;
+  apertureFstop: number;
+  apertureBlades: number;
+  apertureRatio: number;
+  apertureRotation: number;
+}
+
+export type SerializedCameraDof = Omit<BlendCameraDofSettings, 'focusObjectAddress'>;
+
+export interface BlendCameraData {
+  name: string;
+  address: bigint;
+  type: 'perspective' | 'orthographic';
+  lens: number;
+  sensorWidth: number;
+  sensorHeight: number;
+  sensorFit: number;
+  orthoScale: number;
+  shiftX: number;
+  shiftY: number;
+  clipStart: number;
+  clipEnd: number;
+  dof: BlendCameraDofSettings;
+}
+
+export interface BlendCompositorGlare {
+  type: 'GHOSTS' | 'STREAKS' | 'FOG_GLOW' | 'SIMPLE_STAR';
+  quality: number;
+  threshold: number;
+  mix: number;
+  size: number;
+  fade: number;
+  streaks: number;
+}
+
+export interface BlendCompositorColorBalance {
+  lift: [number, number, number];
+  gamma: [number, number, number];
+  gain: [number, number, number];
+  slope: [number, number, number];
+  offset: [number, number, number];
+  power: [number, number, number];
+}
+
+export interface BlendCompositorLensDistortion {
+  distortion: number;
+  dispersion: number;
+  jitter: boolean;
+  projector: boolean;
+  fit: boolean;
+}
+
+export interface BlendCompositorDefocus {
+  fstop: number;
+  maxBlur: number;
+  threshold: number;
+  useZBuffer: boolean;
+}
+
+export interface BlendCompositorIR {
+  enabled: boolean;
+  nodeTypes: string[];
+  bloom: BlendCompositorGlare | null;
+  colorBalance: BlendCompositorColorBalance | null;
+  lensDistortion: BlendCompositorLensDistortion | null;
+  defocus: BlendCompositorDefocus | null;
+}
+
+export type RigidBodyType = 'ACTIVE' | 'PASSIVE';
+export type RigidBodyShape =
+  | 'BOX'
+  | 'SPHERE'
+  | 'CAPSULE'
+  | 'CYLINDER'
+  | 'CONE'
+  | 'CONVEX_HULL'
+  | 'MESH';
+
+export interface BlendRigidBodyWorld {
+  enabled: boolean;
+  gravityGltf: [number, number, number];
+  substepsPerFrame: number;
+  solverIterations: number;
+  timeScale: number;
+  bodyCount: number;
+}
+
+export interface BlendRigidBodyObject {
+  objectName: string;
+  objectAddress: bigint;
+  type: RigidBodyType;
+  shape: RigidBodyShape;
+  mass: number;
+  friction: number;
+  restitution: number;
+  margin: number;
+  linearDamping: number;
+  angularDamping: number;
+  kinematic: boolean;
+  enabled: boolean;
+}
+
+export type SerializedRigidBody = Omit<BlendRigidBodyObject, 'objectAddress'>;
+
+export interface BlendPointCacheTrack {
+  objectName: string;
+  objectAddress: bigint;
+  cacheName: string;
+  source: 'CLOTH' | 'SOFT_BODY' | 'RIGID_BODY';
+  startFrame: number;
+  endFrame: number;
+  step: number;
+  pointCount: number;
+  frames: number[];
+  positionsGltf: Float32Array;
+}
+
+export interface BlendCurvePath {
+  name: string;
+  address: bigint;
+  objectName: string;
+  objectAddress: bigint;
+  closed: boolean;
+  pointsGltf: Float32Array;
+  pointCount: number;
+  isText: boolean;
+  textContent?: string;
+}
+
+export interface BlendCollectionInstance {
+  instancerObjectName: string;
+  instancerObjectAddress: bigint;
+  collectionName: string;
+  collectionAddress: bigint;
+  members: Array<{
+    memberObjectAddress: bigint;
+    memberObjectName: string;
+    meshAddress: bigint;
+    matrixWorldBlender: number[];
+  }>;
+}
+
+export type BlendConstraintType =
+  | 'TRACK_TO'
+  | 'COPY_LOCATION'
+  | 'COPY_ROTATION'
+  | 'COPY_SCALE'
+  | 'MAINTAIN_VOLUME'
+  | 'FOLLOW_PATH'
+  | 'IK'
+  | 'DAMPED_TRACK'
+  | 'LOCKED_TRACK'
+  | 'LIMIT_LOCATION'
+  | 'LIMIT_ROTATION'
+  | 'OTHER';
+
+export interface BlendConstraintIR {
+  ownerType: 'object' | 'bone';
+  ownerObjectName: string;
+  ownerObjectAddress: bigint;
+  ownerBoneName?: string;
+  name: string;
+  type: BlendConstraintType;
+  blenderTypeCode: number;
+  enabled: boolean;
+  influence: number;
+  targetObjectAddress: bigint;
+  targetObjectName: string | null;
+  subtarget?: string;
+  trackAxis?: string;
+  upAxis?: string;
+  useX?: boolean;
+  useY?: boolean;
+  useZ?: boolean;
+  invertX?: boolean;
+  invertY?: boolean;
+  invertZ?: boolean;
+  useOffset?: boolean;
+  freeAxis?: 'X' | 'Y' | 'Z';
+  volume?: number;
+  offset?: number;
+  offsetFactor?: number;
+  followCurve?: boolean;
+  poleTargetName?: string | null;
+  poleAngle?: number;
+  chainLength?: number;
+  iterations?: number;
+  weight?: number;
+  orientWeight?: number;
+}
+
+export type SerializedConstraint = Omit<
+  BlendConstraintIR,
+  'ownerObjectAddress' | 'targetObjectAddress'
+>;
+
+export type BlendAreaLightShape = 'SQUARE' | 'RECTANGLE' | 'DISK' | 'ELLIPSE';
+
+export interface BlendLightData {
+  name: string;
+  address: bigint;
+  type: 'point' | 'directional' | 'spot' | 'area';
+  color: [number, number, number];
+  intensity: number;
+  range?: number;
+  innerConeAngle?: number;
+  outerConeAngle?: number;
+  shadowSoftSize: number;
+  sunAngle: number;
+  areaShape?: BlendAreaLightShape;
+  areaSize?: number;
+  areaSizeY?: number;
+  useNodes: boolean;
+  nodeEmissionColor?: [number, number, number];
+  nodeEmissionStrength?: number;
+  blackbodyKelvin?: number;
+  blenderType: string;
+  blenderEnergy: number;
+}
+
+export interface BlendSkySettings {
+  model: 'PREETHAM' | 'HOSEK_WILKIE' | 'NISHITA';
+  sunDirection: [number, number, number];
+  sunElevation: number;
+  sunRotation: number;
+  sunIntensity: number;
+  altitude: number;
+  airDensity: number;
+  dustDensity: number;
+  ozoneDensity: number;
+  turbidity: number;
+  groundAlbedo: number;
+  sunDisc: boolean;
+}
+
+export interface BlendWorldBranch {
+  kind: 'solid' | 'environment' | 'sky';
+  color: [number, number, number];
+  strength: number;
+  imageAddress?: bigint | null;
+  imageName?: string;
+  imagePath?: string;
+  rotationEuler?: [number, number, number];
+  sky?: BlendSkySettings;
+}
+
+export interface BlendWorldData {
+  name: string;
+  address: bigint;
+  useNodes: boolean;
+  horizonColor: [number, number, number];
+  environment: BlendWorldBranch;
+  cameraBackground: BlendWorldBranch | null;
+  hasLightPathSplit: boolean;
+}
+
+export interface BlendColorManagement {
+  viewTransform: string;
+  look: string;
+  exposure: number;
+  exposureMultiplier: number;
+  gamma: number;
+  displayDevice: string;
+}
+
+export interface BlendTimelineInfo {
+  fps: number;
+  fpsBase: number;
+  effectiveFps: number;
+  startFrame: number;
+  endFrame: number;
+  currentFrame: number;
+  renderEngine: string;
+}
+
+export interface BlendModifierInfo {
+  name: string;
+  type: string;
+  enabledViewport: boolean;
+  enabledRender: boolean;
+  evaluated: boolean;
+}
+
+export interface GeoNodesInstanceBatch {
+  sourceObjectName: string;
+  instanceObjectAddress: bigint;
+  instanceMeshAddress: bigint;
+  matricesGltf: Float32Array;
+  count: number;
+  nodeGroupName: string;
+}
+
+export interface BlendBoneData {
+  name: string;
+  parentName: string | null;
+  headBlender: [number, number, number];
+  tailBlender: [number, number, number];
+  armMatrixBlender: number[];
+  localMatrixBlender: number[];
+  length: number;
+}
+
+export interface BlendArmatureData {
+  name: string;
+  address: bigint;
+  bones: BlendBoneData[];
+}
+
+export interface BlendPoseChannelData {
+  boneName: string;
+  loc: [number, number, number];
+  quat: [number, number, number, number];
+  eul: [number, number, number];
+  scale: [number, number, number];
+  rotMode: number;
+  poseMatrixBlender: number[];
+}
+
+export interface BlendKeyframeChannel {
+  targetType: 'object' | 'bone' | 'shapekey' | 'light' | 'material';
+  targetObjectAddress: bigint;
+  targetName: string;
+  boneName?: string;
+  shapeKeyName?: string;
+  property: 'translation' | 'rotation' | 'scale' | 'weights' | 'energy' | 'color';
+  times: Float32Array;
+  values: Float32Array;
+  interpolation: 'LINEAR' | 'STEP';
+}
+
+export interface BlendAnimationClip {
+  name: string;
+  actionAddress: bigint;
+  slotHandle: number | null;
+  format: 'legacy' | 'slotted';
+  duration: number;
+  channels: BlendKeyframeChannel[];
+}
+
+export interface BlendObjectData {
+  name: string;
+  address: bigint;
+  type: string;
+  typeCode: number;
+  dataAddress: bigint;
+  parentAddress: bigint;
+  armatureAddress: bigint;
+  instanceCollectionAddress: bigint;
+  matrixWorldBlender: number[];
+  matrixLocalBlender: number[];
+  hasValidObmat: boolean;
+  materialOverrides: (bigint | null)[];
+  materialBits: number[];
+  vertexGroupNames: string[];
+  poseChannels: Map<string, BlendPoseChannelData>;
+  actionAddress: bigint;
+  actionSlotHandle: number;
+  modifiers: BlendModifierInfo[];
+  hidden: boolean;
+  /** Whether the object is visible in Blender's viewport (`(visibility_flag & 1) === 0`). */
+  visibleViewport: boolean;
+  /** Whether the object is enabled for Blender rendering (`(visibility_flag & 4) === 0`). */
+  visibleRender: boolean;
+  collections: string[];
+  /** Custom properties extracted from `Object.id.properties` (`IDProperty`). */
+  customProperties: BlendCustomProperties;
+}
+
+export interface BlendCollectionInfo {
+  name: string;
+  address: bigint;
+  objectAddresses: bigint[];
+  children: BlendCollectionInfo[];
+  hidden: boolean;
+  excludedInViewLayer?: boolean;
+  instanceOffset?: [number, number, number];
+  customProperties?: BlendCustomProperties;
+}
+
+export interface BlendSceneData {
+  name: string;
+  address: bigint;
+  activeCameraAddress: bigint;
+  worldAddress: bigint;
+  renderWidth: number;
+  renderHeight: number;
+  objectAddresses: bigint[];
+  collections: BlendCollectionInfo[];
+  worldColor: [number, number, number];
+  colorManagement: BlendColorManagement;
+  timeline: BlendTimelineInfo;
+  compositor: BlendCompositorIR | null;
+  rigidBodyWorld: BlendRigidBodyWorld | null;
+  customProperties: BlendCustomProperties;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-GLB Transferable ParsedBlendScene (Worker -> Renderer Direct Format)
+// ---------------------------------------------------------------------------
+
+export interface ParsedImage {
+  id: number;
+  name: string;
+  filepath: string;
+  packed: boolean;
+  mimeType: string | null;
+  colorspace: string;
+  isHdr: boolean;
+  /** Compact standalone Uint8Array (never sharing the full .blend ArrayBuffer). */
+  bytes: Uint8Array | null;
+}
+
+export interface ParsedMaterial {
+  id: number;
+  name: string;
+  useNodes: boolean;
+  baseColorFactor: [number, number, number, number];
+  metallicFactor: number;
+  roughnessFactor: number;
+  emissiveFactor: [number, number, number];
+  emissiveStrength: number;
+  alphaMode: 'OPAQUE' | 'MASK' | 'BLEND';
+  alphaCutoff: number;
+  doubleSided: boolean;
+  transmissionFactor: number;
+  ior: number;
+  clearcoatFactor: number;
+  clearcoatRoughness: number;
+  specularFactor: number;
+  baseColorImageId: number | null;
+  baseColorTransform: TextureTransform2D | null;
+  normalImageId: number | null;
+  normalScale: number;
+  metallicImageId: number | null;
+  roughnessImageId: number | null;
+  occlusionImageId: number | null;
+  occlusionStrength: number;
+  emissiveImageId: number | null;
+  nodeTypes: string[];
+  missingExternalTextures: string[];
+  proceduralShader: ProceduralShaderIR | null;
+}
+
+export interface ParsedMeshPrimitive {
+  materialSlot: number;
+  positions: Float32Array;
+  normals: Float32Array;
+  uvs: Float32Array | null;
+  colors: Uint8Array | null;
+  joints: Uint16Array | null;
+  weights: Float32Array | null;
+  morphTargets: Array<{
+    name: string;
+    weight: number;
+    positionDeltas: Float32Array;
+  }>;
+  indices: Uint16Array | Uint32Array;
+}
+
+export interface ParsedMesh {
+  id: number;
+  /** Stable dedup key (shared datablock or per-object modified mesh). */
+  cacheKey: string;
+  name: string;
+  layout: 'legacy-mvert' | 'modern-soa';
+  vertexCount: number;
+  polygonCount: number;
+  triangleCount: number;
+  hasUVs: boolean;
+  hasVertexColors: boolean;
+  hasSkinning: boolean;
+  shapeKeyNames: string[];
+  shapeKeyDefaults: number[];
+  materialIds: (number | null)[];
+  primitives: ParsedMeshPrimitive[];
+}
+
+export interface ParsedCamera {
+  id: number;
+  name: string;
+  type: 'perspective' | 'orthographic';
+  lens: number;
+  sensorWidth: number;
+  sensorHeight: number;
+  sensorFit: number;
+  orthoScale: number;
+  shiftX: number;
+  shiftY: number;
+  clipStart: number;
+  clipEnd: number;
+  dof: SerializedCameraDof;
+}
+
+export interface ParsedLight {
+  id: number;
+  name: string;
+  type: 'point' | 'directional' | 'spot' | 'area';
+  color: [number, number, number];
+  intensity: number;
+  range?: number;
+  innerConeAngle?: number;
+  outerConeAngle?: number;
+  shadowSoftSize: number;
+  sunAngle: number;
+  areaShape?: BlendAreaLightShape;
+  areaSize?: number;
+  areaSizeY?: number;
+  blenderType: string;
+  blenderEnergy: number;
+}
+
+export interface ParsedWorldBranch {
+  kind: 'solid' | 'environment' | 'sky';
+  color: [number, number, number];
+  strength: number;
+  imageId: number | null;
+  imageName?: string;
+  imagePath?: string;
+  rotationEuler?: [number, number, number];
+  sky?: BlendSkySettings;
+}
+
+export interface ParsedWorld {
+  id: number;
+  name: string;
+  useNodes: boolean;
+  horizonColor: [number, number, number];
+  environment: ParsedWorldBranch;
+  cameraBackground: ParsedWorldBranch | null;
+  hasLightPathSplit: boolean;
+}
+
+export interface ParsedArmatureBone {
+  name: string;
+  parentIndex: number; // -1 for root bone
+  localMatrixYUp: Float32Array;
+}
+
+export interface ParsedArmature {
+  id: number;
+  name: string;
+  bones: ParsedArmatureBone[];
+}
+
+export interface ParsedSkinBinding {
+  armatureNodeId: number;
+  armatureId: number;
+  inverseBindMatrices: Float32Array;
+}
+
+export interface ParsedSceneNode {
+  id: number;
+  name: string;
+  blenderType: string;
+  parentId: number; // -1 for root node
+  /** Local column-major 4x4 matrix in Three.js Y-up space. */
+  localMatrixYUp: Float32Array;
+  meshId: number | null;
+  /** Resolved per-slot material IDs (incorporating Object materialOverrides & matbits). */
+  materialIds: (number | null)[];
+  cameraId: number | null;
+  lightId: number | null;
+  armatureId: number | null;
+  skin: ParsedSkinBinding | null;
+  collections: string[];
+  modifiers: BlendModifierInfo[];
+  hidden: boolean;
+  visibleViewport: boolean;
+  visibleRender: boolean;
+  /** Custom properties extracted from `Object.id.properties`. */
+  customProperties: BlendCustomProperties;
+  isCollectionInstanceMember?: boolean;
+}
+
+export interface ParsedGeoNodesBatch {
+  sourceObjectName: string;
+  nodeGroupName: string;
+  meshId: number;
+  materialIds: (number | null)[];
+  count: number;
+  matricesYUp: Float32Array;
+}
+
+export interface ParsedCurvePath {
+  name: string;
+  objectName: string;
+  closed: boolean;
+  isText: boolean;
+  textContent?: string;
+  pointCount: number;
+  pointsYUp: Float32Array;
+}
+
+export interface ParsedPointCache {
+  objectName: string;
+  cacheName: string;
+  source: 'CLOTH' | 'SOFT_BODY' | 'RIGID_BODY';
+  startFrame: number;
+  endFrame: number;
+  step: number;
+  pointCount: number;
+  frames: number[];
+  positionsYUp: Float32Array;
+}
+
+export interface ParsedAnimationTrack {
+  targetType: 'object' | 'bone' | 'shapekey' | 'light' | 'material';
+  targetNodeId: number; // -1 if bone/global lookup by name
+  targetName: string;
+  boneName?: string;
+  property: 'translation' | 'rotation' | 'scale' | 'weights';
+  times: Float32Array;
+  values: Float32Array;
+  interpolation: 'LINEAR' | 'STEP';
+}
+
+export interface ParsedAnimationClip {
+  name: string;
+  format: 'legacy' | 'slotted';
+  duration: number;
+  tracks: ParsedAnimationTrack[];
+}
+
+export interface ParsedSceneDescriptor {
+  id: number;
+  name: string;
+  activeCameraNodeId: number | null;
+  worldId: number | null;
+  renderWidth: number;
+  renderHeight: number;
+  worldColor: [number, number, number];
+  colorManagement: BlendColorManagement;
+  timeline: BlendTimelineInfo;
+  compositor: BlendCompositorIR | null;
+  rigidBodyWorld: BlendRigidBodyWorld | null;
+  collections: string[];
+  /** Custom properties extracted from `Scene.id.properties`. */
+  customProperties: BlendCustomProperties;
+  nodes: ParsedSceneNode[];
+  geoNodesBatches: ParsedGeoNodesBatch[];
+  curvePaths: ParsedCurvePath[];
+  pointCaches: ParsedPointCache[];
+  rigidBodies: SerializedRigidBody[];
+  constraints: SerializedConstraint[];
+}
+
+export interface ParseStats {
+  inputBytes: number;
+  uncompressedBytes: number;
+  parseMs: number;
+  sceneCount: number;
+  objectCount: number;
+  meshCount: number;
+  primitiveCount: number;
+  vertexCount: number;
+  triangleCount: number;
+  materialCount: number;
+  proceduralMaterialCount: number;
+  imageCount: number;
+  packedImageCount: number;
+  cameraCount: number;
+  lightCount: number;
+  areaLightCount: number;
+  armatureCount: number;
+  animationCount: number;
+  shapeKeyCount: number;
+  evaluatedModifierCount: number;
+  geoNodesInstanceCount: number;
+  rigidBodyCount: number;
+  pointCacheCount: number;
+  curveCount: number;
+  collectionInstanceCount: number;
+  constraintCount: number;
+  customPropertyCount: number;
+}
+
+/**
+ * Complete engine-agnostic, zero-GLB, Web-Worker-Transferable AST of a `.blend` file.
+ * Consumed directly by `plugblend/three` or any third-party renderer (Babylon.js, PlayCanvas, WebGPU).
+ */
+export interface ParsedBlendScene {
+  header: BlendHeader;
+  activeSceneIndex: number;
+  images: ParsedImage[];
+  materials: ParsedMaterial[];
+  meshes: ParsedMesh[];
+  cameras: ParsedCamera[];
+  lights: ParsedLight[];
+  worlds: ParsedWorld[];
+  armatures: ParsedArmature[];
+  scenes: ParsedSceneDescriptor[];
+  animations: ParsedAnimationClip[];
+  warnings: BlendWarning[];
+  stats: ParseStats;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Parser, Worker & Performance Configuration Types (Engine-Agnostic)
+// ---------------------------------------------------------------------------
+
+export type LoadStage =
+  | 'downloading'
+  | 'decompressing'
+  | 'parsing-header'
+  | 'parsing-sdna'
+  | 'extracting-meshes'
+  | 'evaluating-modifiers'
+  | 'extracting-materials'
+  | 'extracting-animations'
+  | 'building-scene'
+  | 'complete';
+
+export interface LoadProgressEvent {
+  stage: LoadStage;
+  /** Normalized progress in `[0, 1]`. */
+  progress: number;
+  /** Bytes loaded during `'downloading'` stage, if known. */
+  loadedBytes?: number;
+  /** Total byte size during `'downloading'` stage, if known. */
+  totalBytes?: number;
+  message: string;
+}
+
+export interface ParseBlendOptions {
+  sceneName?: string;
+  allScenes?: boolean;
+  includeHidden?: boolean;
+  includeLights?: boolean;
+  includeCameras?: boolean;
+  evaluateModifiers?: boolean;
+  includeAnimations?: boolean;
+  includeProceduralShaders?: boolean;
+  tessellateCurves?: boolean;
+  expandCollectionInstances?: boolean;
+  /** Optional pluggable Zstandard decompressor hook (overrides built-in `fzstd`). */
+  decompressZstd?: BlendDecompressorHook;
+  /** Optional pluggable Gzip decompressor hook (overrides native `DecompressionStream` / `fflate`). */
+  decompressGzip?: BlendDecompressorHook;
+  /** Disable built-in `fzstd` fallback if you strictly want custom/external Zstd handling (default: true). */
+  allowBuiltinZstd?: boolean;
+  /** Optional isolated extension registry (defaults to `defaultExtensionRegistry`). */
+  extensions?: PlugBlendExtensionRegistry;
+  /** Optional progress listener invoked at each parsing stage. */
+  onProgress?: (event: LoadProgressEvent) => void;
+}
+
+export interface BlendWorkerParserOptions extends ParseBlendOptions {
+  /** Parse off-main-thread in a Web Worker using Transferable buffers (default: true). */
+  useWorker?: boolean;
+  /** Optional custom Worker URL or factory for custom bundler setups. */
+  workerUrl?: string | URL;
+  workerFactory?: () => Worker;
+  /** Optional AbortSignal to cancel in-flight downloads or worker parses. */
+  signal?: AbortSignal;
+  /** Completion lifecycle hook. */
+  onLoad?: (scene: ParsedBlendScene) => void;
+  /** Error lifecycle hook. */
+  onError?: (error: Error) => void;
+}
+
+export type PerformancePreset = 'auto' | 'low' | 'medium' | 'high' | 'ultra';
+export type ShadowQuality = 'off' | 'low' | 'medium' | 'high';
+export type RenderMode = 'continuous' | 'on-demand';
+export type ShadingMode = 'pbr' | 'clay' | 'normals' | 'wireframe';
+export type WorldMode = 'studio' | 'blender';
+
+export interface PerformanceSettings {
+  preset: PerformancePreset;
+  maxPixelRatio: number;
+  antialias: boolean;
+  shadowQuality: ShadowQuality;
+  targetFPS: number;
+  powerPreference: WebGLPowerPreference;
+  useWorker: boolean;
+  pauseWhenOffscreen: boolean;
+  autoScaleDPR: boolean;
+  renderMode: RenderMode;
+  /** Automatically collapse repeated static meshes into InstancedMesh (default: true). */
+  autoInstance: boolean;
+  /** Minimum identical instances required before auto-instancing kicks in (default: 2). */
+  autoInstanceThreshold: number;
+}
+
+export type PerformanceConfig = Partial<PerformanceSettings>;
+
+export interface PerformanceMetrics {
+  fps: number;
+  frameTimeMs: number;
+  renderTimeMs: number;
+  pixelRatio: number;
+  targetPixelRatio: number;
+  drawCalls: number;
+  triangles: number;
+  geometries: number;
+  textures: number;
+  instancedBatches: number;
+  paused: boolean;
+  pauseReason: 'none' | 'offscreen' | 'hidden' | 'idle' | 'manual';
+  memoryMB: number | null;
+}

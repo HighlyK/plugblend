@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs & npm tarballs
+dist/
+examples/*/dist/
+*.tsbuildinfo
+*.tgz
+
+# Oversized local fixture (>100MB GitHub limit without LFS); scene.blend (18MB) is tracked
+fixtures/test.blend
+
+# Caches & logs
+.vite/
+.cache/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

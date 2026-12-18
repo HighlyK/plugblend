@@ -1,0 +1,119 @@
+/**
+ * @module parser/transferable
+ * Compacts TypedArray views that share a larger parent buffer (such as the raw decompressed
+ * `.blend` ArrayBuffer) and collects every unique `ArrayBuffer` inside `ParsedBlendScene`
+ * for zero-copy Web Worker `postMessage(payload, transferables)`.
+ */
+import type { ParsedBlendScene } from '../core/types.js';
+
+type TypedArray =
+  | Float32Array
+  | Uint8Array
+  | Uint16Array
+  | Uint32Array
+  | Int16Array
+  | Int32Array;
+
+/**
+ * Ensures a TypedArray owns its exact byte range in a standalone `ArrayBuffer`
+ * so transferring it never drags along the multi-megabyte source `.blend` buffer.
+ */
+export function detachCompact<T extends TypedArray>(arr: T): T {
+  if (arr.byteOffset === 0 && arr.byteLength === arr.buffer.byteLength) {
+    return arr;
+  }
+  return arr.slice() as T;
+}
+
+/**
+ * Compacts all buffers inside `scene` (in-place) and returns a deduplicated array
+ * of `Transferable` `ArrayBuffer` objects ready for `worker.postMessage(msg, transferables)`.
+ */
+export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
+  const seen = new Set<ArrayBuffer>();
+  const add = (arr: TypedArray | null | undefined): void => {
+    if (!arr || arr.byteLength === 0) return;
+    if (arr.buffer instanceof ArrayBuffer) {
+      seen.add(arr.buffer);
+    }
+  };
+
+  for (const img of scene.images) {
+    if (img.bytes) {
+      img.bytes = detachCompact(img.bytes);
+      add(img.bytes);
+    }
+  }
+
+  for (const mesh of scene.meshes) {
+    for (const prim of mesh.primitives) {
+      prim.positions = detachCompact(prim.positions);
+      prim.normals = detachCompact(prim.normals);
+      prim.indices = detachCompact(prim.indices);
+      add(prim.positions);
+      add(prim.normals);
+      add(prim.indices);
+      if (prim.uvs) {
+        prim.uvs = detachCompact(prim.uvs);
+        add(prim.uvs);
+      }
+      if (prim.colors) {
+        prim.colors = detachCompact(prim.colors);
+        add(prim.colors);
+      }
+      if (prim.joints) {
+        prim.joints = detachCompact(prim.joints);
+        add(prim.joints);
+      }
+      if (prim.weights) {
+        prim.weights = detachCompact(prim.weights);
+        add(prim.weights);
+      }
+      for (const mt of prim.morphTargets) {
+        mt.positionDeltas = detachCompact(mt.positionDeltas);
+        add(mt.positionDeltas);
+      }
+    }
+  }
+
+  for (const arm of scene.armatures) {
+    for (const bone of arm.bones) {
+      bone.localMatrixYUp = detachCompact(bone.localMatrixYUp);
+      add(bone.localMatrixYUp);
+    }
+  }
+
+  for (const sc of scene.scenes) {
+    for (const node of sc.nodes) {
+      node.localMatrixYUp = detachCompact(node.localMatrixYUp);
+      add(node.localMatrixYUp);
+      if (node.skin) {
+        node.skin.inverseBindMatrices = detachCompact(node.skin.inverseBindMatrices);
+        add(node.skin.inverseBindMatrices);
+      }
+    }
+    for (const batch of sc.geoNodesBatches) {
+      batch.matricesYUp = detachCompact(batch.matricesYUp);
+      add(batch.matricesYUp);
+    }
+    for (const cp of sc.curvePaths) {
+      cp.pointsYUp = detachCompact(cp.pointsYUp);
+      add(cp.pointsYUp);
+    }
+    for (const pc of sc.pointCaches) {
+      pc.positionsYUp = detachCompact(pc.positionsYUp);
+      add(pc.positionsYUp);
+    }
+  }
+
+  for (const clip of scene.animations) {
+    for (const tr of clip.tracks) {
+      tr.times = detachCompact(tr.times);
+      tr.values = detachCompact(tr.values);
+      add(tr.times);
+      add(tr.values);
+    }
+  }
+
+  return Array.from(seen);
+}
