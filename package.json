@@ -1,6 +1,6 @@
 {
   "name": "plugblend",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Plug native .blend files directly into the web. Zero GLB conversion.",
   "author": "HighlyK <opmiraku@gmail.com>",
   "homepage": "https://github.com/HighlyK/plugblend#readme",
