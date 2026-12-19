@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Live .blend Testbench & Audit Tool
+    url: https://highlyk.github.io/plugblend/
+    about: Drop your .blend file in the browser to inspect parsed meshes, materials, and diagnostics locally.
+  - name: Developer Guide
+    url: https://github.com/HighlyK/plugblend/blob/main/docs/DEVELOPER_GUIDE.md
+    about: Setup instructions for Vite, Three.js, React, and custom extensions.

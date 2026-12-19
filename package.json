@@ -1,9 +1,9 @@
 {
   "name": "plugblend",
   "version": "1.0.1",
-  "description": "Plug native .blend files directly into the web. Zero GLB conversion.",
-  "author": "HighlyK <opmiraku@gmail.com>",
-  "homepage": "https://github.com/HighlyK/plugblend#readme",
+  "description": "Load and render native Blender (.blend) files directly in the browser, Three.js, and Vite — zero GLB conversion.",
+  "author": "BhoneMinThantZ <opmiraku@gmail.com>",
+  "homepage": "https://highlyk.github.io/plugblend/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/HighlyK/plugblend.git"
@@ -14,13 +14,19 @@
   "keywords": [
     "blender",
     "blend",
+    "blend-loader",
+    "blender-parser",
+    "blender-to-web",
     "threejs",
+    "three-loader",
+    "react-three-fiber",
     "vite",
     "vite-plugin",
     "webgl",
     "webgpu",
-    "3d",
-    "parser",
+    "3d-viewer",
+    "zero-glb",
+    "sdna",
     "web-worker",
     "typescript",
     "plugblend"
@@ -74,10 +80,15 @@
     }
   },
   "files": [
-    "assets",
+    "assets/logo.svg",
+    "assets/logo-64.png",
+    "assets/logo.webp",
+    "assets/logo-wordmark-dark.png",
+    "assets/logo-wordmark-light.png",
     "dist",
     "docs",
     "llms.txt",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE"
   ],

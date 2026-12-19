@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a .blend parsing issue, rendering glitch, or runtime error
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! If you tested your file in the [live demo](https://highlyk.github.io/plugblend/), exporting the JSON from **Audit → Export JSON** helps us fix it much faster.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to see.
+    validations:
+      required: true
+  - type: input
+    id: blender-version
+    attributes:
+      label: Blender Version & Compression
+      placeholder: e.g. Blender 4.3.2 (Zstd) or Blender 5.0.0 (Uncompressed)
+    validations:
+      required: true
+  - type: dropdown
+    id: entry-point
+    attributes:
+      label: Entry Point Used
+      options:
+        - plugblend (PlugBlendScene)
+        - plugblend/three (BlendLoader)
+        - plugblend/core (parseBlend / BlendWorkerParser)
+        - plugblend/vite (Vite plugin)
+        - Live Demo / Playground
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction / Error Output / Audit JSON
+      description: Paste any console errors, PlugBlendError code, or attach a minimal .blend file.
+      render: text

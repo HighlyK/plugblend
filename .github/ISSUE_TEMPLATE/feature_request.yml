@@ -1,0 +1,17 @@
+name: Feature / Blender Support Request
+description: Request support for a Blender modifier, shader node, constraint, or API enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What Blender feature or web workflow do you need?
+      description: Explain what you're trying to load or build with PlugBlend.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or Extension Hook
+      description: Would this live in core or as a plugin via plugblend/extensions?
