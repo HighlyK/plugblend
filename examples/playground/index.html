@@ -3,217 +3,246 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PlugBlend — Plug Native .blend Files Directly Into The Web</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>PlugBlend — Native .blend Web Showcase &amp; Testbench</title>
   </head>
   <body>
     <div id="app">
-      <div id="viewport-wrap">
-        <canvas id="viewport"></canvas>
-
-        <header id="topbar">
+      <!-- Slim Single-Row Studio Header -->
+      <header id="header">
+        <div class="header-left">
           <div class="brand">
-            <span class="brand-dot"></span>
+            <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+              <rect x="2" y="2" width="60" height="60" rx="14" fill="#121318" stroke="#2D313E" stroke-width="2"/>
+              <g stroke="#EA7600" stroke-width="5" stroke-linecap="round">
+                <line x1="17.2" y1="19.6" x2="10.4" y2="14.2"/>
+                <line x1="14.5" y1="27" x2="8.2" y2="27"/>
+                <line x1="17.2" y1="34.4" x2="10.4" y2="39.8"/>
+                <circle cx="27" cy="27" r="12.2" fill="none"/>
+              </g>
+              <circle cx="27" cy="27" r="5" fill="#2E86DE"/>
+              <rect x="34.5" y="35.5" width="23.5" height="22.5" rx="5.5" fill="#F7DF1E" stroke="#121318" stroke-width="2.6"/>
+              <path d="M44.1 41.6V49.3C44.1 51.0 42.9 52.1 41.2 52.1C40.1 52.1 39.3 51.6 38.8 50.8" stroke="#121318" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M53.4 43.3C52.9 42.1 51.8 41.5 50.4 41.5C48.9 41.5 47.9 42.3 47.9 43.6C47.9 44.9 49.0 45.6 50.8 46.1C52.6 46.6 53.8 47.4 53.8 49.1C53.8 50.9 52.4 52.1 50.4 52.1C48.8 52.1 47.7 51.4 47.1 50.2" stroke="#121318" stroke-width="2.45" stroke-linecap="round"/>
+            </svg>
             <span class="brand-name">PlugBlend</span>
-            <span class="brand-tag">Zero-GLB</span>
+            <span class="brand-ver">1.0</span>
           </div>
 
-          <div class="divider"></div>
+          <span class="sep"></span>
 
-          <div class="toolbar-group">
-            <label class="label" for="asset-select">Asset</label>
-            <select id="asset-select">
-              <option value="scene">scene.blend (Blender 5.0 Bugatti)</option>
-              <option value="beach">fixtures/test.blend (Blender 2.82 Beach)</option>
-            </select>
-          </div>
+          <select id="asset-select" class="select-compact" aria-label="Sample asset">
+            <option value="scene">Bugatti Tourbillon (Blender 5.0 · Zstd)</option>
+            <option value="beach">Beach Scene (Blender 2.82 · Legacy)</option>
+          </select>
 
-          <div class="toolbar-group">
-            <label class="label" for="preset-select">Perf</label>
-            <select id="preset-select">
-              <option value="auto">Auto</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="ultra">Ultra</option>
-            </select>
-          </div>
+          <select id="scene-select" class="select-compact hidden" aria-label="Blender Scene"></select>
 
-          <div class="toolbar-group">
-            <label class="label" for="scene-select">Scene</label>
-            <select id="scene-select"></select>
-          </div>
-
-          <div class="toolbar-group">
-            <label class="label" for="camera-select">Camera</label>
-            <select id="camera-select">
-              <option value="orbit">Orbit Overview</option>
-            </select>
-          </div>
-
-          <div class="toolbar-group">
-            <label class="label" for="shading-select">Shading</label>
-            <select id="shading-select">
-              <option value="pbr">PBR</option>
-              <option value="clay">Clay</option>
-              <option value="normals">Normals</option>
-              <option value="wireframe">Wireframe</option>
-            </select>
-          </div>
-
-          <div class="toolbar-actions">
-            <button id="btn-fit" class="icon-btn" title="Frame scene (F)">Frame</button>
-            <button id="btn-world" class="icon-btn" title="Switch Studio / Native Blender World">Blend World</button>
-            <button id="btn-hud" class="icon-btn active" title="Toggle live Performance HUD">HUD</button>
-            <label class="upload-btn" title="Open any local .blend file natively in Web Worker">
-              Open .blend
-              <input id="file-input" type="file" accept=".blend" hidden />
-            </label>
-            <button id="btn-toggle-sidebar" class="icon-btn active" title="Toggle Studio Inspector">Inspector</button>
-          </div>
-        </header>
-
-        <!-- Animation Playback Bar (auto-shown when clips exist) -->
-        <div id="anim-bar" class="hidden">
-          <button id="btn-anim-play" class="icon-btn">Play</button>
-          <select id="anim-select"></select>
-          <input id="anim-scrub" type="range" min="0" max="1" step="0.001" value="0" />
-          <span id="anim-time" class="mono">0.00s</span>
+          <label class="btn btn-primary" title="Test any local .blend file directly in your browser (zero upload)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.5V10.5M8 2.5L4.75 5.75M8 2.5L11.25 5.75M2.5 11.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H12.5C13.05 13.5 13.5 13.05 13.5 12.5V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Open .blend</span>
+            <input id="file-input" type="file" accept=".blend" hidden />
+          </label>
         </div>
 
-        <div id="status-banner" class="hidden">
-          <span class="spinner"></span>
-          <div class="progress-wrap">
-            <span id="status-text">Streaming .blend into Web Worker…</span>
+        <div class="header-center">
+          <div class="seg" id="shading-seg" role="group" aria-label="Shading mode">
+            <button data-shading="pbr" class="active">PBR</button>
+            <button data-shading="clay">Clay</button>
+            <button data-shading="normals">Normals</button>
+            <button data-shading="wireframe">Wire</button>
+          </div>
+
+          <div class="seg" id="world-seg" role="group" aria-label="Lighting environment">
+            <button data-world="studio" class="active">Studio</button>
+            <button data-world="blender">World</button>
+          </div>
+
+          <select id="camera-select" class="select-compact" aria-label="Active camera">
+            <option value="orbit">Orbit Camera</option>
+          </select>
+
+          <button id="btn-fit" class="btn" title="Frame active model (F)">Frame</button>
+        </div>
+
+        <div class="header-right">
+          <button id="btn-hud" class="btn active" title="Toggle Performance HUD (H)">HUD</button>
+          <button id="btn-toggle-sidebar" class="btn active" title="Toggle Inspector (I)">Inspector</button>
+          <a class="btn btn-ghost" href="https://github.com/HighlyK/plugblend" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </header>
+
+      <!-- Main Workspace: Full-Bleed 3D Stage + Clean Collapsible Inspector -->
+      <div id="workspace">
+        <main id="viewport-wrap">
+          <canvas id="viewport"></canvas>
+
+          <!-- Streaming Progress Indicator -->
+          <div id="status-banner" class="hidden" role="status" aria-live="polite">
+            <div class="loader-row">
+              <span class="loader-dot"></span>
+              <span id="status-text">Parsing native .blend in Web Worker…</span>
+              <span id="status-pct" class="mono">0%</span>
+            </div>
             <div class="progress-track"><div id="progress-fill"></div></div>
           </div>
-        </div>
 
-        <div id="toast" class="hidden"></div>
-
-        <footer id="statusbar">
-          <div id="stat-file" class="stat-pill">scene.blend</div>
-          <div id="stat-blender" class="stat-pill">Blender —</div>
-          <div id="stat-cm" class="stat-pill">CM: —</div>
-          <div id="stat-geo" class="stat-pill">0 tris · 0 calls</div>
-          <div id="stat-inst" class="stat-pill">0 instanced</div>
-          <div id="stat-time" class="stat-pill">0 ms</div>
-          <div id="stat-fps" class="stat-pill stat-accent">— FPS</div>
-        </footer>
-
-        <div id="drop-overlay" class="hidden">
-          <div class="drop-card">
-            <div class="drop-title">Drop any .blend file</div>
-            <div class="drop-sub">Parsed natively off-thread in a Web Worker — zero .glb conversion, zero Blender binary</div>
+          <!-- Actionable Error Banner (tests PlugBlendError codes cleanly) -->
+          <div id="error-banner" class="hidden" role="alert">
+            <div class="error-body">
+              <strong id="error-title">Could not load .blend</strong>
+              <p id="error-msg"></p>
+            </div>
+            <button id="btn-error-close" class="btn-icon" aria-label="Dismiss error">×</button>
           </div>
-        </div>
-      </div>
 
-      <aside id="sidebar">
-        <div class="tabs">
-          <button class="tab active" data-tab="controls">Controls</button>
-          <button class="tab" data-tab="scene">Outliner</button>
-          <button class="tab" data-tab="materials">Materials</button>
-          <button class="tab" data-tab="binary">Inspector</button>
-        </div>
+          <!-- Subtle Toast -->
+          <div id="toast" class="hidden"></div>
 
-        <div class="tab-panels">
-          <!-- Controls Tab: Unified Feature Toggles + Granular Performance + Live Material API Demo -->
-          <section class="panel active" id="panel-controls">
-            <div class="kv-section">Feature Toggles — scene.toggle(feature, bool)</div>
-            <div id="feature-toggles" class="toggle-grid"></div>
+          <!-- Minimal Animation Transport Dock (shown only when clips exist) -->
+          <div id="anim-bar" class="hidden">
+            <button id="btn-anim-play" class="btn btn-sm">Play</button>
+            <select id="anim-select" class="select-compact" aria-label="Animation clip"></select>
+            <input id="anim-scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Scrub timeline" />
+            <span id="anim-time" class="mono">0.00s</span>
+          </div>
 
-            <div class="kv-section">Performance Settings — scene.setPerformance(...)</div>
-            <div class="perf-form">
-              <div class="perf-row">
-                <span>Preset</span>
-                <div class="segmented" id="preset-buttons">
-                  <button data-preset="auto" class="active">Auto</button>
-                  <button data-preset="low">Low</button>
-                  <button data-preset="medium">Med</button>
-                  <button data-preset="high">High</button>
-                  <button data-preset="ultra">Ultra</button>
+          <!-- Single-Line Monochrome Status Strip -->
+          <div id="statusbar">
+            <span id="stat-summary" class="mono">Ready</span>
+            <span class="status-hint">Drop any <code>.blend</code> anywhere · 100% client-side, zero upload</span>
+          </div>
+
+          <!-- Clean Full-Stage Drop Zone Overlay -->
+          <div id="drop-overlay" class="hidden">
+            <div class="drop-frame">
+              <div class="drop-title">Drop .blend file to test locally</div>
+              <div class="drop-sub">Parsed natively in a Web Worker · Zero GLB conversion · Zero server upload</div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Studio Inspector Drawer -->
+        <aside id="sidebar">
+          <nav class="tabs" role="tablist">
+            <button class="tab active" data-tab="scene" role="tab">Scene</button>
+            <button class="tab" data-tab="controls" role="tab">Controls</button>
+            <button class="tab" data-tab="audit" role="tab">Audit</button>
+          </nav>
+
+          <div class="tab-panels">
+            <!-- SCENE TAB: Searchable Outliner + Custom Properties + Inline Material Editor -->
+            <section class="panel active" id="panel-scene">
+              <div class="section-head">
+                <span>Hierarchy</span>
+                <span id="outliner-count" class="mono muted">0</span>
+              </div>
+              <input id="outliner-search" class="input-search" type="search" placeholder="Filter objects…" aria-label="Filter scene objects" />
+              <div id="outliner-list" class="outliner-list"></div>
+              <div id="selection-card" class="detail-card hidden"></div>
+
+              <div class="section-head" style="margin-top: 14px">
+                <span>Materials</span>
+                <span id="materials-count" class="mono muted">0</span>
+              </div>
+              <div id="materials-list" class="materials-list"></div>
+            </section>
+
+            <!-- CONTROLS TAB: Performance Presets + 9 Feature Switches + Live Code Snippet -->
+            <section class="panel" id="panel-controls">
+              <div class="section-head">
+                <span>Performance Preset</span>
+                <span id="perf-preset-label" class="mono muted">AUTO</span>
+              </div>
+              <div class="seg seg-full" id="preset-buttons">
+                <button data-preset="auto" class="active">Auto</button>
+                <button data-preset="low">Low</button>
+                <button data-preset="medium">Med</button>
+                <button data-preset="high">High</button>
+                <button data-preset="ultra">Ultra</button>
+              </div>
+
+              <div class="form-stack">
+                <div class="form-row">
+                  <label for="ctrl-dpr">Max Pixel Ratio</label>
+                  <div class="range-inline">
+                    <input id="ctrl-dpr" type="range" min="0.75" max="3" step="0.25" value="2" />
+                    <span id="val-dpr" class="mono val-fixed">2.00x</span>
+                  </div>
                 </div>
-              </div>
-              <div class="perf-row">
-                <span>Max DPR <strong id="val-dpr" class="mono">2.0x</strong></span>
-                <input id="ctrl-dpr" type="range" min="0.75" max="3" step="0.25" value="2" />
-              </div>
-              <div class="perf-row">
-                <span>Shadow Quality</span>
-                <select id="ctrl-shadow">
-                  <option value="off">Off</option>
-                  <option value="low">Low (512)</option>
-                  <option value="medium">Medium (1024)</option>
-                  <option value="high">High (2048)</option>
-                </select>
-              </div>
-              <div class="perf-row">
-                <span>Target FPS</span>
-                <select id="ctrl-fps">
-                  <option value="30">30 FPS</option>
-                  <option value="60" selected>60 FPS</option>
-                  <option value="120">120 FPS</option>
-                </select>
-              </div>
-              <div class="perf-row">
-                <span>Render Mode</span>
-                <select id="ctrl-rendermode">
-                  <option value="continuous">Continuous</option>
-                  <option value="on-demand">On-Demand (Static)</option>
-                </select>
-              </div>
-              <label class="check-row">
-                <input id="ctrl-autodpr" type="checkbox" checked />
-                <span>Adaptive DPR Scaling (<code>autoScaleDPR</code>)</span>
-              </label>
-              <label class="check-row">
-                <input id="ctrl-offscreen" type="checkbox" checked />
-                <span>Pause When Off-Screen (<code>IntersectionObserver</code>)</span>
-              </label>
-              <label class="check-row">
-                <input id="ctrl-worker" type="checkbox" checked />
-                <span>Web Worker Off-Thread Parser (<code>useWorker</code>)</span>
-              </label>
-            </div>
+                <div class="form-row">
+                  <label for="ctrl-shadow">Shadows</label>
+                  <select id="ctrl-shadow" class="select-compact">
+                    <option value="off">Off</option>
+                    <option value="low">Low (512)</option>
+                    <option value="medium">Medium (1024)</option>
+                    <option value="high">High (2048)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="ctrl-fps">Target FPS</label>
+                  <select id="ctrl-fps" class="select-compact">
+                    <option value="30">30 FPS</option>
+                    <option value="60" selected>60 FPS</option>
+                    <option value="120">120 FPS</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="ctrl-rendermode">Render Loop</label>
+                  <select id="ctrl-rendermode" class="select-compact">
+                    <option value="continuous">Continuous</option>
+                    <option value="on-demand">On-Demand</option>
+                  </select>
+                </div>
 
-            <div class="kv-section">Live Material Customizer — scene.setMaterial(...)</div>
-            <div class="perf-form">
-              <div class="perf-row">
-                <span>Material</span>
-                <select id="custom-mat-select"></select>
+                <label class="switch-row">
+                  <span>Adaptive DPR (<code>autoScaleDPR</code>)</span>
+                  <input id="ctrl-autodpr" type="checkbox" class="switch" checked />
+                </label>
+                <label class="switch-row">
+                  <span>Pause Off-Screen</span>
+                  <input id="ctrl-offscreen" type="checkbox" class="switch" checked />
+                </label>
+                <label class="switch-row">
+                  <span>Web Worker Parser</span>
+                  <input id="ctrl-worker" type="checkbox" class="switch" checked />
+                </label>
               </div>
-              <div class="perf-row">
-                <span>Tint Color</span>
-                <input id="custom-mat-color" type="color" value="#3b82f6" />
-              </div>
-              <div class="perf-row">
-                <span>Metalness <strong id="val-met" class="mono">0.50</strong></span>
-                <input id="custom-mat-met" type="range" min="0" max="1" step="0.02" value="0.5" />
-              </div>
-              <div class="perf-row">
-                <span>Roughness <strong id="val-rough" class="mono">0.35</strong></span>
-                <input id="custom-mat-rough" type="range" min="0" max="1" step="0.02" value="0.35" />
-              </div>
-            </div>
-          </section>
 
-          <section class="panel" id="panel-scene">
-            <div class="panel-hint">Click an object to inspect; toggle dot to hide/show.</div>
-            <div id="outliner-list" class="list"></div>
-            <div id="selection-card" class="detail-card hidden"></div>
-          </section>
+              <div class="section-head" style="margin-top: 16px">
+                <span>Runtime Features</span>
+                <span class="mono muted">scene.toggle()</span>
+              </div>
+              <div id="feature-toggles" class="switch-list"></div>
 
-          <section class="panel" id="panel-materials">
-            <div id="materials-list" class="list"></div>
-          </section>
+              <div class="section-head" style="margin-top: 16px">
+                <span>Embed Snippet</span>
+                <button id="btn-copy-code" class="btn-link">Copy</button>
+              </div>
+              <pre id="code-snippet" class="code-box"></pre>
+            </section>
 
-          <section class="panel" id="panel-binary">
-            <div id="binary-info" class="kv-grid"></div>
-            <div class="kv-section" style="margin-top:12px">Diagnostics <span id="warn-badge" class="badge">0</span></div>
-            <div id="warnings-list" class="list"></div>
-          </section>
-        </div>
-      </aside>
+            <!-- AUDIT TAB: Drop-In .blend Compatibility & Performance Report -->
+            <section class="panel" id="panel-audit">
+              <div class="kpi-grid" id="audit-kpis"></div>
+
+              <div class="section-head" style="margin-top: 14px">
+                <span>Binary &amp; Scene Report</span>
+                <button id="btn-export-report" class="btn-link">Export JSON</button>
+              </div>
+              <div id="binary-info" class="kv-table"></div>
+
+              <div class="section-head" style="margin-top: 14px">
+                <span>Diagnostics</span>
+                <span id="warn-badge" class="mono muted">0</span>
+              </div>
+              <div id="warnings-list" class="diag-list"></div>
+            </section>
+          </div>
+        </aside>
+      </div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>

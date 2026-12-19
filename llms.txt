@@ -1,0 +1,94 @@
+# PlugBlend (`plugblend`)
+
+> Plug native `.blend` files directly into the web. Zero GLB conversion.
+
+PlugBlend is a pure-TypeScript 3D web library that parses native Blender (`.blend`) binary files directly in the browser (via Web Workers and zero-copy Transferable `ArrayBuffer`s) or in Node.js — with zero `.glb`/`.gltf` conversion, zero `GLTFLoader`, and zero local Blender binaries.
+
+## Package Entry Points (`sideEffects: false`)
+
+- `plugblend` — High-level `PlugBlendScene` drop-in canvas viewer, 9 live feature toggles, performance presets, and Three.js escape hatches (`.scene`, `.camera`, `.renderer`, `.getObject(name)`, `.onFrame(cb)`).
+- `plugblend/three` — Three.js `BlendLoader` (`extends THREE.Loader` with `load`, `loadAsync`, `parse`) plus `SceneBuilder`, `GeometryOptimizer`, `MaterialBuilder`, `WorldBuilder`. Requires `three` as a `peerDependency`.
+- `plugblend/core` — 100% engine-agnostic `.blend` parser (`parseBlend`, `parseBlendFile`, `BlendWorkerParser`) with **zero Three.js imports** (safe for Babylon.js, PlayCanvas, WebGPU, or Node.js).
+- `plugblend/vite` — Zero-config Vite plugin (`plugblend()`) enabling `.blend` asset imports, ES-module Web Worker bundling (`optimizeDeps.exclude`), and live `Ctrl+S` `.blend` hot-reloading.
+- `plugblend/client` — Ambient TypeScript declarations (`/// <reference types="plugblend/client" />`) for `*.blend` and `*.blend?url`.
+- `plugblend/performance` — `PerformanceManager`, `RenderLoop`, `PerformanceHUD`, `ResourceTracker`.
+- `plugblend/controls` — `OrbitController`, `ResizeController`, `AnimationController`, `ScrollSyncController`, `ConstraintSolver`, `PhysicsController`.
+- `plugblend/extensions` — Typed plugin registries: `MaterialNodeTranslator`, `ModifierEvaluator`, `AnimationRigAdapter`, `WorldEnvironmentAdapter`, `GeometryNodeHook`.
+- `plugblend/worker` — Standalone bundled ES-module Web Worker (`dist/worker.js`).
+
+## Mandatory Setup Rules for Agents & Developers
+
+1. Install `plugblend` and `three` (`npm install plugblend three`). For engine-agnostic parsing only, install `plugblend` alone and import from `plugblend/core`.
+2. In **Vite** projects, ALWAYS add `plugblend()` from `plugblend/vite` in `vite.config.ts`. Without it, Vite's `optimizeDeps` pre-bundler can break the relative `./worker.js` URL during `vite dev`.
+3. Add `/// <reference types="plugblend/client" />` in `src/vite-env.d.ts` for TypeScript `.blend` imports.
+4. NEVER convert `.blend` to `.glb`/`.gltf`, NEVER import `GLTFLoader`, and NEVER invoke a local `blender` CLI binary.
+5. ALWAYS call `scene.dispose()` (or `result.dispose(); loader.dispose();` for `BlendLoader`) on component unmount in React/Vue/Svelte SPAs to release GPU buffers, textures, and Web Workers.
+
+## Canonical Recipes
+
+### 1. Vite Config (`vite.config.ts`)
+```ts
+import { defineConfig } from 'vite';
+import { plugblend } from 'plugblend/vite';
+
+export default defineConfig({
+  plugins: [plugblend()],
+});
+```
+
+### 2. Minimal 5-Line Viewer (`plugblend`)
+```ts
+import { PlugBlendScene } from 'plugblend';
+import sceneUrl from './scene.blend';
+
+const scene = new PlugBlendScene('#viewer', {
+  features: { debugHUD: true },
+  performance: { preset: 'auto' },
+});
+await scene.load(sceneUrl);
+```
+
+### 3. Pure Three.js (`plugblend/three`)
+```ts
+import { BlendLoader } from 'plugblend/three';
+
+const loader = new BlendLoader();
+const { scene, animations, cameras, lights, parsed, dispose } = await loader.loadAsync('/models/scene.blend');
+threeScene.add(scene);
+// Cleanup: dispose(); loader.dispose();
+```
+
+### 4. Engine-Agnostic Parser (`plugblend/core` — Zero Three.js)
+```ts
+import { parseBlend, BlendWorkerParser } from 'plugblend/core';
+
+const buffer = await fetch('/models/scene.blend').then((r) => r.arrayBuffer());
+const parsed = await parseBlend(buffer, { evaluateModifiers: true });
+// parsed.meshes, parsed.materials, parsed.scenes[parsed.activeSceneIndex].nodes
+```
+
+### 5. Escape Hatches & Live Customization
+```ts
+const obj = scene.getObject('Wheel_FL');
+const customProps = obj?.userData.customProperties; // Extracted Blender ID.properties
+scene.setMaterial('CarPaint', { color: '#1d4ed8', metalness: 0.85, roughness: 0.16 });
+scene.toggle('shadows', false);
+scene.setPerformance({ preset: 'medium', maxPixelRatio: 1.5, autoScaleDPR: true });
+const stop = scene.onFrame(({ delta, camera, metrics }) => { /* custom tick */ });
+```
+
+## Runtime Feature Toggles (`scene.toggle(feature, enabled)`)
+`lighting`, `shadows`, `postProcessing`, `animations`, `scrollSync`, `physics`, `orbitControls`, `autoResize`, `debugHUD`
+
+## Performance Presets & Controls (`scene.setPerformance(config)`)
+- Presets: `'auto' | 'low' | 'medium' | 'high' | 'ultra'`
+- Granular: `maxPixelRatio`, `antialias`, `shadowQuality` (`'off'|'low'|'medium'|'high'`), `targetFPS`, `powerPreference`, `useWorker`, `pauseWhenOffscreen`, `autoScaleDPR`, `renderMode` (`'continuous'|'on-demand'`), `autoInstance`, `autoInstanceThreshold`
+
+## Typed Error Classes (`plugblend` / `plugblend/core`)
+- `PlugBlendError` (`.code`, `.hint`): `INVALID_INPUT`, `UNSUPPORTED_COMPRESSION`, `DECOMPRESSION_FAILED`, `INVALID_HEADER`, `UNSUPPORTED_VERSION`, `MISSING_DNA`, `CORRUPT_BLOCK`, `NETWORK_ERROR`, `WORKER_ERROR`, `DISPOSED`
+- Subclasses: `PlugBlendCompressionError`, `PlugBlendHeaderError`, `PlugBlendFormatError`
+
+## Full Documentation
+- Developer Manual: `docs/DEVELOPER_GUIDE.md`
+- AI Coding Agent Manual: `docs/AI_AGENT_MANUAL.md`
+- README & Compatibility Matrix: `README.md`

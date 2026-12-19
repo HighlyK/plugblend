@@ -1,6 +1,7 @@
 import './styles.css';
 import * as THREE from 'three';
 import {
+  PlugBlendError,
   PlugBlendScene,
   type LoadedBlendAsset,
   type PerformancePreset,
@@ -10,7 +11,7 @@ import {
   type ShadowQuality,
 } from 'plugblend';
 
-// Native binary `.blend` asset URLs — ZERO `.glb` / `.gltf` conversion!
+// Native binary `.blend` asset URL — ZERO `.glb` / `.gltf` conversion
 import bugattiBlendUrl from '../../../scene.blend?url';
 
 // Optional local 115MB fixture (excluded from GitHub repo due to 100MB file limit; discovered if present locally)
@@ -21,27 +22,26 @@ const optionalFixtures = import.meta.glob<string>('../../../fixtures/test.blend'
 });
 const beachBlendUrl: string | null = Object.values(optionalFixtures)[0] ?? null;
 
-const ALL_FEATURES: Array<{ key: PlugBlendFeature; label: string }> = [
+const FEATURE_META: Array<{ key: PlugBlendFeature; label: string }> = [
   { key: 'lighting', label: 'Lighting' },
   { key: 'shadows', label: 'Shadows' },
   { key: 'postProcessing', label: 'Post-FX / DoF' },
   { key: 'animations', label: 'Animations' },
   { key: 'scrollSync', label: 'Scroll Sync' },
   { key: 'physics', label: 'Physics' },
-  { key: 'orbitControls', label: 'Orbit' },
+  { key: 'orbitControls', label: 'Orbit Controls' },
   { key: 'autoResize', label: 'Auto Resize' },
   { key: 'debugHUD', label: 'Debug HUD' },
 ];
 
 // DOM references
 const assetSelect = document.getElementById('asset-select') as HTMLSelectElement;
-const presetSelect = document.getElementById('preset-select') as HTMLSelectElement;
 const sceneSelect = document.getElementById('scene-select') as HTMLSelectElement;
 const cameraSelect = document.getElementById('camera-select') as HTMLSelectElement;
-const shadingSelect = document.getElementById('shading-select') as HTMLSelectElement;
+const shadingSeg = document.getElementById('shading-seg') as HTMLDivElement;
+const worldSeg = document.getElementById('world-seg') as HTMLDivElement;
 
 const btnFit = document.getElementById('btn-fit') as HTMLButtonElement;
-const btnWorld = document.getElementById('btn-world') as HTMLButtonElement;
 const btnHud = document.getElementById('btn-hud') as HTMLButtonElement;
 const btnToggleSidebar = document.getElementById('btn-toggle-sidebar') as HTMLButtonElement;
 const fileInput = document.getElementById('file-input') as HTMLInputElement;
@@ -49,7 +49,12 @@ const sidebar = document.getElementById('sidebar') as HTMLElement;
 
 const statusBanner = document.getElementById('status-banner') as HTMLDivElement;
 const statusText = document.getElementById('status-text') as HTMLSpanElement;
+const statusPct = document.getElementById('status-pct') as HTMLSpanElement;
 const progressFill = document.getElementById('progress-fill') as HTMLDivElement;
+const errorBanner = document.getElementById('error-banner') as HTMLDivElement;
+const errorTitle = document.getElementById('error-title') as HTMLElement;
+const errorMsg = document.getElementById('error-msg') as HTMLParagraphElement;
+const btnErrorClose = document.getElementById('btn-error-close') as HTMLButtonElement;
 const toastEl = document.getElementById('toast') as HTMLDivElement;
 const dropOverlay = document.getElementById('drop-overlay') as HTMLDivElement;
 
@@ -58,17 +63,18 @@ const btnAnimPlay = document.getElementById('btn-anim-play') as HTMLButtonElemen
 const animSelect = document.getElementById('anim-select') as HTMLSelectElement;
 const animScrub = document.getElementById('anim-scrub') as HTMLInputElement;
 const animTime = document.getElementById('anim-time') as HTMLSpanElement;
+const statSummary = document.getElementById('stat-summary') as HTMLSpanElement;
 
-const statFile = document.getElementById('stat-file') as HTMLDivElement;
-const statBlender = document.getElementById('stat-blender') as HTMLDivElement;
-const statCm = document.getElementById('stat-cm') as HTMLDivElement;
-const statGeo = document.getElementById('stat-geo') as HTMLDivElement;
-const statInst = document.getElementById('stat-inst') as HTMLDivElement;
-const statTime = document.getElementById('stat-time') as HTMLDivElement;
-const statFps = document.getElementById('stat-fps') as HTMLDivElement;
+const outlinerSearch = document.getElementById('outliner-search') as HTMLInputElement;
+const outlinerList = document.getElementById('outliner-list') as HTMLDivElement;
+const outlinerCount = document.getElementById('outliner-count') as HTMLSpanElement;
+const selectionCard = document.getElementById('selection-card') as HTMLDivElement;
+const materialsList = document.getElementById('materials-list') as HTMLDivElement;
+const materialsCount = document.getElementById('materials-count') as HTMLSpanElement;
 
 const featureTogglesEl = document.getElementById('feature-toggles') as HTMLDivElement;
 const presetButtons = document.getElementById('preset-buttons') as HTMLDivElement;
+const perfPresetLabel = document.getElementById('perf-preset-label') as HTMLSpanElement;
 const ctrlDpr = document.getElementById('ctrl-dpr') as HTMLInputElement;
 const valDpr = document.getElementById('val-dpr') as HTMLElement;
 const ctrlShadow = document.getElementById('ctrl-shadow') as HTMLSelectElement;
@@ -77,23 +83,22 @@ const ctrlRenderMode = document.getElementById('ctrl-rendermode') as HTMLSelectE
 const ctrlAutoDpr = document.getElementById('ctrl-autodpr') as HTMLInputElement;
 const ctrlOffscreen = document.getElementById('ctrl-offscreen') as HTMLInputElement;
 const ctrlWorker = document.getElementById('ctrl-worker') as HTMLInputElement;
+const codeSnippetEl = document.getElementById('code-snippet') as HTMLPreElement;
+const btnCopyCode = document.getElementById('btn-copy-code') as HTMLButtonElement;
 
-const customMatSelect = document.getElementById('custom-mat-select') as HTMLSelectElement;
-const customMatColor = document.getElementById('custom-mat-color') as HTMLInputElement;
-const customMatMet = document.getElementById('custom-mat-met') as HTMLInputElement;
-const valMet = document.getElementById('val-met') as HTMLElement;
-const customMatRough = document.getElementById('custom-mat-rough') as HTMLInputElement;
-const valRough = document.getElementById('val-rough') as HTMLElement;
-
-const outlinerList = document.getElementById('outliner-list') as HTMLDivElement;
-const selectionCard = document.getElementById('selection-card') as HTMLDivElement;
-const materialsList = document.getElementById('materials-list') as HTMLDivElement;
+const auditKpis = document.getElementById('audit-kpis') as HTMLDivElement;
 const binaryInfo = document.getElementById('binary-info') as HTMLDivElement;
 const warningsList = document.getElementById('warnings-list') as HTMLDivElement;
 const warnBadge = document.getElementById('warn-badge') as HTMLSpanElement;
+const btnExportReport = document.getElementById('btn-export-report') as HTMLButtonElement;
+
+// Hide optional 115MB local fixture option when deployed to GitHub Pages
+if (!beachBlendUrl) {
+  assetSelect.querySelector<HTMLOptionElement>('option[value="beach"]')?.remove();
+}
 
 // ---------------------------------------------------------------------------
-// 1. Initialize PlugBlendScene (Programmable Engine — Zero GLB Conversion!)
+// 1. Initialize PlugBlendScene (Zero GLB Conversion)
 // ---------------------------------------------------------------------------
 const pbScene = new PlugBlendScene('#viewport', {
   features: {
@@ -114,28 +119,55 @@ const pbScene = new PlugBlendScene('#viewport', {
     autoScaleDPR: true,
   },
   worldMode: 'studio',
-  backgroundColor: '#101520',
+  backgroundColor: '#0b0c0f',
 });
 
-// Subtle ground reference grid added directly via PlugBlendScene's `.scene` escape hatch
-const gridHelper = new THREE.GridHelper(20, 20, 0x334155, 0x1e293b);
+// Subtle architectural ground grid added via `.scene` escape hatch
+const gridHelper = new THREE.GridHelper(24, 24, 0x242731, 0x16181f);
 pbScene.scene.add(gridHelper);
 
 let activeFileName = 'scene.blend';
 let selectionBoxHelper: THREE.BoxHelper | null = null;
 let toastTimer: number | null = null;
+let cachedOutlinerItems: THREE.Object3D[] = [];
+let expandedMaterialName: string | null = null;
 
 function showToast(msg: string): void {
   toastEl.textContent = msg;
   toastEl.classList.remove('hidden');
   if (toastTimer !== null) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), 3200);
+  toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), 2600);
+}
+
+function showError(err: Error): void {
+  errorTitle.textContent =
+    err instanceof PlugBlendError ? `PlugBlendError (${err.code})` : 'Failed to load .blend';
+  errorMsg.textContent = err.message;
+  errorBanner.classList.remove('hidden');
+}
+
+function hideError(): void {
+  errorBanner.classList.add('hidden');
 }
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${bytes} B`;
+}
+
+function formatCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 function linearToCssHex(rgba: [number, number, number, number]): string {
@@ -150,38 +182,41 @@ function clearSelection(): void {
     selectionBoxHelper = null;
   }
   selectionCard.classList.add('hidden');
-  for (const el of outlinerList.querySelectorAll('.outliner-row.selected')) {
-    el.classList.remove('selected');
-  }
+  outlinerList.querySelectorAll('.outliner-row.selected').forEach((el) => el.classList.remove('selected'));
 }
 
 // ---------------------------------------------------------------------------
-// 2. Sync Feature Toggles & Performance Controls UI
+// 2. Sync Controls & Embed Code Snippet
 // ---------------------------------------------------------------------------
 function renderFeatureToggles(): void {
   const flags = pbScene.getFeatures();
   featureTogglesEl.innerHTML = '';
-  for (const f of ALL_FEATURES) {
-    const btn = document.createElement('button');
-    btn.className = `toggle-pill${flags[f.key] ? ' active' : ''}`;
-    btn.dataset.feature = f.key;
-    btn.innerHTML = `<span>${f.label}</span><span class="dot"></span>`;
-    btn.addEventListener('click', () => {
-      const next = pbScene.toggle(f.key);
-      btn.classList.toggle('active', next);
+  for (const f of FEATURE_META) {
+    const label = document.createElement('label');
+    label.className = 'switch-row';
+    const span = document.createElement('span');
+    span.textContent = f.label;
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.className = 'switch';
+    input.dataset.feature = f.key;
+    input.checked = flags[f.key];
+    input.addEventListener('change', () => {
+      const next = pbScene.toggle(f.key, input.checked);
       if (f.key === 'debugHUD') btnHud.classList.toggle('active', next);
-      showToast(`${f.label}: ${next ? 'ON' : 'OFF'}`);
+      updateCodeSnippet();
     });
-    featureTogglesEl.appendChild(btn);
+    label.append(span, input);
+    featureTogglesEl.appendChild(label);
   }
 }
 
 function syncPerformanceUI(): void {
   const p = pbScene.getPerformance();
-  presetSelect.value = p.preset;
-  for (const btn of presetButtons.querySelectorAll<HTMLButtonElement>('button')) {
+  perfPresetLabel.textContent = p.preset.toUpperCase();
+  presetButtons.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.preset === p.preset);
-  }
+  });
   ctrlDpr.value = String(Math.min(3, p.maxPixelRatio));
   valDpr.textContent = `${p.maxPixelRatio.toFixed(2)}x`;
   ctrlShadow.value = p.shadowQuality;
@@ -190,33 +225,54 @@ function syncPerformanceUI(): void {
   ctrlAutoDpr.checked = p.autoScaleDPR;
   ctrlOffscreen.checked = p.pauseWhenOffscreen;
   ctrlWorker.checked = p.useWorker;
+  updateCodeSnippet();
+}
+
+function updateCodeSnippet(): void {
+  const f = pbScene.getFeatures();
+  const p = pbScene.getPerformance();
+  const filePath = `./${activeFileName.split('/').pop() ?? 'scene.blend'}`;
+  codeSnippetEl.textContent = [
+    `import { PlugBlendScene } from 'plugblend';`,
+    `import modelUrl from '${filePath}';`,
+    ``,
+    `const scene = new PlugBlendScene('#viewer', {`,
+    `  features: { shadows: ${f.shadows}, debugHUD: ${f.debugHUD}, postProcessing: ${f.postProcessing} },`,
+    `  performance: { preset: '${p.preset}', maxPixelRatio: ${p.maxPixelRatio}, useWorker: ${p.useWorker} },`,
+    `});`,
+    `await scene.load(modelUrl);`,
+  ].join('\n');
 }
 
 renderFeatureToggles();
 syncPerformanceUI();
 
 // ---------------------------------------------------------------------------
-// 3. Lifecycle Event Hooks (Streaming Progress, Load, Telemetry Frame, Error)
+// 3. Lifecycle Events
 // ---------------------------------------------------------------------------
 pbScene.on('progress', (ev) => {
   if (ev.stage === 'complete') {
     statusBanner.classList.add('hidden');
     return;
   }
+  hideError();
   statusBanner.classList.remove('hidden');
   statusText.textContent = ev.message;
-  progressFill.style.width = `${Math.round(ev.progress * 100)}%`;
+  const pct = Math.round(ev.progress * 100);
+  statusPct.textContent = `${pct}%`;
+  progressFill.style.width = `${pct}%`;
 });
 
 pbScene.on('error', (err) => {
   statusBanner.classList.add('hidden');
-  showToast(`Load error: ${err.message}`);
+  showError(err);
 });
 
 pbScene.on('toggle', ({ feature, enabled }) => {
-  const pill = featureTogglesEl.querySelector<HTMLButtonElement>(`button[data-feature="${feature}"]`);
-  pill?.classList.toggle('active', enabled);
+  const input = featureTogglesEl.querySelector<HTMLInputElement>(`input[data-feature="${feature}"]`);
+  if (input) input.checked = enabled;
   if (feature === 'debugHUD') btnHud.classList.toggle('active', enabled);
+  updateCodeSnippet();
   updateDebugHandle();
 });
 
@@ -225,8 +281,8 @@ pbScene.on('performance', () => {
   updateDebugHandle();
 });
 
-let lastBarUpdate = 0;
-pbScene.on('frame', ({ metrics }) => {
+let lastStatusUpdate = 0;
+pbScene.onFrame(({ metrics }) => {
   if (selectionBoxHelper) selectionBoxHelper.update();
 
   const anim = pbScene.getAnimationController();
@@ -236,48 +292,66 @@ pbScene.on('frame', ({ metrics }) => {
   }
 
   const now = performance.now();
-  if (now - lastBarUpdate >= 350) {
-    lastBarUpdate = now;
-    statFps.textContent = metrics.paused ? `PAUSED` : `${metrics.fps} FPS`;
-    statGeo.textContent = `${metrics.triangles.toLocaleString()} tris · ${metrics.drawCalls} calls`;
+  if (now - lastStatusUpdate >= 400) {
+    lastStatusUpdate = now;
+    refreshStatusStrip(metrics.fps, metrics.paused);
   }
 });
 
 pbScene.on('load', (asset) => {
+  hideError();
   clearSelection();
   onAssetLoaded(asset);
 });
 
-function onAssetLoaded(asset: LoadedBlendAsset): void {
-  const { parsed, sceneIndex, root, cameras, animations, loadMs, instancedBatches } = asset;
+function refreshStatusStrip(fps?: number, paused?: boolean): void {
+  const asset = pbScene.getAsset();
+  if (!asset) return;
+  const { parsed, sceneIndex, loadMs, usedWorker } = asset;
   const sc = parsed.scenes[sceneIndex];
+  const fpsStr = paused ? 'PAUSED' : fps !== undefined ? `${fps} FPS` : '';
+  const parts = [
+    activeFileName,
+    `Blender v${parsed.header.version} (${parsed.header.compression})`,
+    usedWorker ? 'Web Worker' : 'Main Thread',
+    `${formatCompact(parsed.stats.triangleCount)} tris`,
+    sc.colorManagement.viewTransform,
+    `${Math.round(loadMs)}ms`,
+    fpsStr,
+  ].filter(Boolean);
+  statSummary.textContent = parts.join('  ·  ');
+}
 
-  // Align ground grid cleanly below scene bounding box
+function onAssetLoaded(asset: LoadedBlendAsset): void {
+  const { parsed, sceneIndex, root, cameras, animations } = asset;
+
+  // Align subtle studio grid below loaded scene bounding box
   root.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(root);
   if (!box.isEmpty()) gridHelper.position.y = box.min.y - 0.01;
 
-  // Populate Scene selector
+  // Scene selector (only shown when .blend contains multiple Blender Scenes)
   sceneSelect.innerHTML = '';
   parsed.scenes.forEach((s, idx) => {
     const opt = document.createElement('option');
     opt.value = String(idx);
-    opt.textContent = `${s.name} (${s.nodes.length} objs)`;
+    opt.textContent = `${s.name} (${s.nodes.length})`;
     sceneSelect.appendChild(opt);
   });
   sceneSelect.value = String(sceneIndex);
+  sceneSelect.classList.toggle('hidden', parsed.scenes.length <= 1);
 
-  // Populate Camera selector
-  cameraSelect.innerHTML = '<option value="orbit">Orbit Overview</option>';
+  // Camera selector
+  cameraSelect.innerHTML = '<option value="orbit">Orbit Camera</option>';
   cameras.forEach((cam, idx) => {
     const opt = document.createElement('option');
     opt.value = String(idx);
-    opt.textContent = `Blend: ${cam.name || `Camera ${idx + 1}`}`;
+    opt.textContent = cam.name || `Camera ${idx + 1}`;
     cameraSelect.appendChild(opt);
   });
   cameraSelect.value = 'orbit';
 
-  // Populate Animation Bar
+  // Animation dock
   const animCtrl = pbScene.getAnimationController();
   if (animCtrl && animations.length > 0) {
     animSelect.innerHTML = '';
@@ -288,7 +362,6 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
       animSelect.appendChild(opt);
     });
     btnAnimPlay.textContent = animCtrl.playing ? 'Pause' : 'Play';
-    btnAnimPlay.classList.toggle('active', animCtrl.playing);
     animScrub.value = '0';
     animTime.textContent = `0.00s / ${animations[0].duration.toFixed(2)}s`;
     animBar.classList.remove('hidden');
@@ -296,48 +369,8 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
     animBar.classList.add('hidden');
   }
 
-  // Populate Live Material Customizer dropdown
-  customMatSelect.innerHTML = '';
-  const matNames = parsed.materials.map((m) => m.name);
-  const defaultMatName = matNames.includes('CarPaint') ? 'CarPaint' : matNames[0] ?? '';
-  for (const m of parsed.materials) {
-    const opt = document.createElement('option');
-    opt.value = m.name;
-    opt.textContent = m.name;
-    customMatSelect.appendChild(opt);
-  }
-  if (defaultMatName) {
-    customMatSelect.value = defaultMatName;
-    syncMaterialCustomizer(defaultMatName);
-  }
-
-  // Footer pills
-  statFile.textContent = `${activeFileName} (${pbScene.getPerformance().useWorker ? 'Worker' : 'Main'})`;
-  statBlender.textContent = `Blender v${parsed.header.version} (${parsed.header.format}, ${parsed.header.compression})`;
-  statCm.textContent = `CM: ${sc.colorManagement.viewTransform} (EV ${sc.colorManagement.exposure >= 0 ? '+' : ''}${sc.colorManagement.exposure.toFixed(1)})`;
-  statInst.textContent = `${instancedBatches} instanced`;
-  statTime.textContent = `parse ${parsed.stats.parseMs}ms · total ${Math.round(loadMs)}ms`;
-
-  renderOutliner(root);
-  renderMaterialsTab(asset);
-  renderInspectorTab(asset);
-  updateDebugHandle();
-}
-
-function syncMaterialCustomizer(matName: string): void {
-  const mat = pbScene.getMaterial(matName);
-  if (mat instanceof THREE.MeshStandardMaterial) {
-    customMatColor.value = `#${mat.color.getHexString()}`;
-    customMatMet.value = String(mat.metalness);
-    valMet.textContent = mat.metalness.toFixed(2);
-    customMatRough.value = String(mat.roughness);
-    valRough.textContent = mat.roughness.toFixed(2);
-  }
-}
-
-function renderOutliner(root: THREE.Object3D): void {
-  outlinerList.innerHTML = '';
-  const items: THREE.Object3D[] = [];
+  // Collect outliner items
+  cachedOutlinerItems = [];
   root.traverse((obj) => {
     if (obj === root) return;
     if (
@@ -346,38 +379,55 @@ function renderOutliner(root: THREE.Object3D): void {
       obj instanceof THREE.Light ||
       obj.children.length > 0
     ) {
-      items.push(obj);
+      cachedOutlinerItems.push(obj);
     }
   });
+  outlinerSearch.value = '';
+  renderOutlinerList('');
+  renderMaterialsList(asset);
+  renderAuditTab(asset);
+  refreshStatusStrip();
+  updateCodeSnippet();
+  updateDebugHandle();
+}
 
-  if (items.length === 0) {
-    outlinerList.innerHTML = '<div class="empty-state">No objects in scene.</div>';
+function renderOutlinerList(filter: string): void {
+  outlinerList.innerHTML = '';
+  const q = filter.trim().toLowerCase();
+  const matches = q
+    ? cachedOutlinerItems.filter((o) => (o.name || '').toLowerCase().includes(q))
+    : cachedOutlinerItems;
+
+  outlinerCount.textContent = `${matches.length}`;
+
+  if (matches.length === 0) {
+    outlinerList.innerHTML = '<div class="empty-state">No matching objects.</div>';
     return;
   }
 
-  for (const obj of items) {
+  for (const obj of matches) {
     const row = document.createElement('div');
     row.className = 'outliner-row';
 
-    const pill = document.createElement('span');
+    const tag = document.createElement('span');
     if (obj instanceof THREE.Camera) {
-      pill.className = 'type-pill camera';
-      pill.textContent = 'CAM';
+      tag.className = 'type-tag cam';
+      tag.textContent = 'CAM';
     } else if (obj instanceof THREE.Light) {
-      pill.className = 'type-pill light';
-      pill.textContent = obj instanceof THREE.RectAreaLight ? 'AREA' : 'LGT';
+      tag.className = 'type-tag lgt';
+      tag.textContent = obj instanceof THREE.RectAreaLight ? 'AREA' : 'LGT';
     } else if (obj instanceof THREE.InstancedMesh) {
-      pill.className = 'type-pill';
-      pill.textContent = `INST×${obj.count}`;
+      tag.className = 'type-tag inst';
+      tag.textContent = `×${obj.count}`;
     } else if (obj instanceof THREE.SkinnedMesh) {
-      pill.className = 'type-pill';
-      pill.textContent = 'SKIN';
+      tag.className = 'type-tag';
+      tag.textContent = 'SKN';
     } else if (obj instanceof THREE.Mesh) {
-      pill.className = 'type-pill';
-      pill.textContent = 'MSH';
+      tag.className = 'type-tag';
+      tag.textContent = 'MSH';
     } else {
-      pill.className = 'type-pill';
-      pill.textContent = 'GRP';
+      tag.className = 'type-tag';
+      tag.textContent = 'GRP';
     }
 
     const nameSpan = document.createElement('span');
@@ -386,6 +436,7 @@ function renderOutliner(root: THREE.Object3D): void {
 
     const eye = document.createElement('button');
     eye.className = `eye-btn${obj.visible ? '' : ' off'}`;
+    eye.title = 'Toggle visibility';
     eye.textContent = obj.visible ? '●' : '○';
     eye.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -395,132 +446,236 @@ function renderOutliner(root: THREE.Object3D): void {
       pbScene.requestRender();
     });
 
-    row.append(pill, nameSpan, eye);
-    row.addEventListener('click', () => {
-      clearSelection();
-      row.classList.add('selected');
-      if (obj instanceof THREE.Mesh || obj.children.length > 0) {
-        selectionBoxHelper = new THREE.BoxHelper(obj, 0xf5792a);
-        pbScene.scene.add(selectionBoxHelper);
-      }
-      const pos = new THREE.Vector3();
-      obj.updateMatrixWorld(true);
-      obj.getWorldPosition(pos);
-      let tris = 0;
-      obj.traverse((c) => {
-        if (c instanceof THREE.Mesh) {
-          const g = c.geometry;
-          const mult = c instanceof THREE.InstancedMesh ? c.count : 1;
-          tris += (g.index ? g.index.count / 3 : (g.attributes.position?.count ?? 0) / 3) * mult;
-        }
-      });
-      const customProps = (obj.userData?.customProperties ?? {}) as Record<string, unknown>;
-      const customKeys = Object.keys(customProps);
-      selectionCard.innerHTML = `
-        <div class="detail-title">${obj.name || '(unnamed)'}</div>
-        <div class="detail-row"><span>Type</span><span>${obj.type}</span></div>
-        <div class="detail-row"><span>World Pos</span><span>${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}</span></div>
-        <div class="detail-row"><span>Triangles</span><span>${Math.round(tris).toLocaleString()}</span></div>
-        <div class="detail-row"><span>Custom Props</span><span>${customKeys.length > 0 ? customKeys.slice(0, 5).join(', ') : 'None'}</span></div>
-      `;
-      selectionCard.classList.remove('hidden');
-      pbScene.requestRender();
-    });
+    row.append(tag, nameSpan, eye);
+    row.addEventListener('click', () => selectObject(obj, row));
     outlinerList.appendChild(row);
   }
 }
 
-function renderMaterialsTab(asset: LoadedBlendAsset): void {
+function selectObject(obj: THREE.Object3D, rowEl: HTMLElement): void {
+  clearSelection();
+  rowEl.classList.add('selected');
+
+  if (obj instanceof THREE.Mesh || obj.children.length > 0) {
+    selectionBoxHelper = new THREE.BoxHelper(obj, 0xe26d2a);
+    pbScene.scene.add(selectionBoxHelper);
+  }
+
+  const pos = new THREE.Vector3();
+  obj.updateMatrixWorld(true);
+  obj.getWorldPosition(pos);
+
+  let tris = 0;
+  obj.traverse((c) => {
+    if (c instanceof THREE.Mesh) {
+      const g = c.geometry;
+      const mult = c instanceof THREE.InstancedMesh ? c.count : 1;
+      tris += (g.index ? g.index.count / 3 : (g.attributes.position?.count ?? 0) / 3) * mult;
+    }
+  });
+
+  const customProps = (obj.userData?.customProperties ?? {}) as Record<string, unknown>;
+  const customKeys = Object.keys(customProps);
+  const propsHtml =
+    customKeys.length > 0
+      ? `<div class="props-block">${escapeHtml(JSON.stringify(customProps, null, 2))}</div>`
+      : '';
+
+  selectionCard.innerHTML = `
+    <div class="detail-title">${escapeHtml(obj.name || '(unnamed)')}</div>
+    <div class="detail-row"><span>Blender Type</span><span>${escapeHtml(String(obj.userData?.blenderType ?? obj.type))}</span></div>
+    <div class="detail-row"><span>Position</span><span>${pos.x.toFixed(2)}, ${pos.y.toFixed(2)}, ${pos.z.toFixed(2)}</span></div>
+    <div class="detail-row"><span>Triangles</span><span>${Math.round(tris).toLocaleString()}</span></div>
+    <div class="detail-row"><span>Custom Props</span><span>${customKeys.length}</span></div>
+    ${propsHtml}
+  `;
+  selectionCard.classList.remove('hidden');
+  pbScene.requestRender();
+}
+
+function renderMaterialsList(asset: LoadedBlendAsset): void {
   materialsList.innerHTML = '';
   const mats = asset.parsed.materials;
+  materialsCount.textContent = String(mats.length);
+
   if (mats.length === 0) {
-    materialsList.innerHTML = '<div class="empty-state">No materials found.</div>';
+    materialsList.innerHTML = '<div class="empty-state">No materials in file.</div>';
     return;
   }
-  for (const m of mats) {
-    const card = document.createElement('div');
-    card.className = 'mat-card';
-    const hex = linearToCssHex(m.baseColorFactor);
-    const tags: string[] = [];
-    if (m.clearcoatFactor > 0.01) tags.push(`Coat ${m.clearcoatFactor.toFixed(2)}`);
-    if (m.transmissionFactor > 0.01) tags.push(`Trans ${m.transmissionFactor.toFixed(2)}`);
-    if (m.baseColorImageId !== null) tags.push('ColorTex');
-    if (m.normalImageId !== null) tags.push('NormalTex');
-    if (m.roughnessImageId !== null) tags.push('RoughTex');
 
-    card.innerHTML = `
-      <div class="mat-head">
-        <div class="swatch" style="background:${hex}"></div>
-        <div class="mat-name">${m.name}</div>
-        <span class="type-pill">${m.proceduralShader?.isProcedural ? 'PROC' : m.useNodes ? 'NODES' : 'BASE'}</span>
+  if (expandedMaterialName && !mats.some((m) => m.name === expandedMaterialName)) {
+    expandedMaterialName = null;
+  }
+
+  for (const m of mats) {
+    const item = document.createElement('div');
+    item.className = 'mat-item';
+
+    const header = document.createElement('div');
+    header.className = 'mat-header';
+    const liveMat = pbScene.getMaterial(m.name);
+    const hex =
+      liveMat instanceof THREE.MeshStandardMaterial
+        ? `#${liveMat.color.getHexString()}`
+        : linearToCssHex(m.baseColorFactor);
+
+    const swatch = document.createElement('span');
+    swatch.className = 'swatch';
+    swatch.style.background = hex;
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'mat-name';
+    nameEl.textContent = m.name;
+
+    const tag = document.createElement('span');
+    tag.className = 'type-tag';
+    tag.textContent = m.proceduralShader?.isProcedural ? 'PROC' : m.useNodes ? 'BSDF' : 'BASE';
+
+    header.append(swatch, nameEl, tag);
+    item.appendChild(header);
+
+    const editor = document.createElement('div');
+    editor.className = `mat-editor${expandedMaterialName === m.name ? '' : ' hidden'}`;
+
+    const curMet = liveMat instanceof THREE.MeshStandardMaterial ? liveMat.metalness : m.metallicFactor;
+    const curRough = liveMat instanceof THREE.MeshStandardMaterial ? liveMat.roughness : m.roughnessFactor;
+
+    editor.innerHTML = `
+      <div class="form-row">
+        <span>Base Color</span>
+        <input type="color" value="${hex}" data-role="color" />
       </div>
-      <div class="mat-props">
-        <span>Met ${m.metallicFactor.toFixed(2)}</span>
-        <span>Rough ${m.roughnessFactor.toFixed(2)}</span>
-        ${tags.map((t) => `<span>${t}</span>`).join('')}
+      <div class="form-row">
+        <span>Metalness</span>
+        <div class="range-inline">
+          <input type="range" min="0" max="1" step="0.02" value="${curMet}" data-role="met" />
+          <span class="mono val-fixed" data-role="met-val">${curMet.toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span>Roughness</span>
+        <div class="range-inline">
+          <input type="range" min="0" max="1" step="0.02" value="${curRough}" data-role="rough" />
+          <span class="mono val-fixed" data-role="rough-val">${curRough.toFixed(2)}</span>
+        </div>
       </div>
     `;
-    materialsList.appendChild(card);
+
+    const colorInp = editor.querySelector<HTMLInputElement>('[data-role="color"]')!;
+    const metInp = editor.querySelector<HTMLInputElement>('[data-role="met"]')!;
+    const metVal = editor.querySelector<HTMLSpanElement>('[data-role="met-val"]')!;
+    const roughInp = editor.querySelector<HTMLInputElement>('[data-role="rough"]')!;
+    const roughVal = editor.querySelector<HTMLSpanElement>('[data-role="rough-val"]')!;
+
+    colorInp.addEventListener('input', () => {
+      swatch.style.background = colorInp.value;
+      pbScene.setMaterial(m.name, { color: colorInp.value });
+    });
+    metInp.addEventListener('input', () => {
+      const v = Number.parseFloat(metInp.value);
+      metVal.textContent = v.toFixed(2);
+      pbScene.setMaterial(m.name, { metalness: v });
+    });
+    roughInp.addEventListener('input', () => {
+      const v = Number.parseFloat(roughInp.value);
+      roughVal.textContent = v.toFixed(2);
+      pbScene.setMaterial(m.name, { roughness: v });
+    });
+
+    header.addEventListener('click', () => {
+      const isOpen = !editor.classList.contains('hidden');
+      materialsList.querySelectorAll('.mat-editor').forEach((el) => el.classList.add('hidden'));
+      if (!isOpen) {
+        editor.classList.remove('hidden');
+        expandedMaterialName = m.name;
+      } else {
+        expandedMaterialName = null;
+      }
+    });
+
+    item.appendChild(editor);
+    materialsList.appendChild(item);
   }
 }
 
-function renderInspectorTab(asset: LoadedBlendAsset): void {
-  const { parsed, sceneIndex, instancedBatches, loadMs } = asset;
+function renderAuditTab(asset: LoadedBlendAsset): void {
+  const { parsed, sceneIndex, instancedBatches, loadMs, usedWorker } = asset;
   const sc = parsed.scenes[sceneIndex];
   const st = parsed.stats;
-  const perf = pbScene.getPerformance();
+  const m = pbScene.getMetrics();
 
-  const sections: Array<{ title: string; rows: Array<[string, string]> }> = [
-    {
-      title: 'Zero-GLB Native Pipeline',
-      rows: [
-        ['File', activeFileName],
-        ['Pipeline', perf.useWorker ? 'Web Worker (Zero-Copy Transferables)' : 'Main Thread Direct'],
-        ['GLB / GLTFLoader', 'None (100% Native .blend)'],
-        ['Blender Version', `v${parsed.header.version} (${parsed.header.format} ${parsed.header.headerSize}B, ${parsed.header.compression})`],
-        ['Binary Size', `${formatBytes(st.inputBytes)} (uncomp ${formatBytes(st.uncompressedBytes)})`],
-        ['Parse / Total', `${st.parseMs}ms / ${Math.round(loadMs)}ms`],
-      ],
-    },
-    {
-      title: 'Geometry, Instancing & Modifiers',
-      rows: [
-        ['Meshes / Primitives', `${st.meshCount} unique / ${st.primitiveCount} prims`],
-        ['Vertices / Tris', `${st.vertexCount.toLocaleString()} / ${st.triangleCount.toLocaleString()}`],
-        ['Auto-Instanced Batches', String(instancedBatches)],
-        ['Evaluated Modifiers', String(st.evaluatedModifierCount)],
-        ['Custom Properties', String(st.customPropertyCount)],
-        ['Packed Images', `${st.packedImageCount} / ${st.imageCount}`],
-      ],
-    },
-    {
-      title: 'Color, Animation, Constraints & Compositor',
-      rows: [
-        ['Color Management', `${sc.colorManagement.viewTransform} (${sc.colorManagement.look})`],
-        ['Animations', parsed.animations.length > 0 ? parsed.animations.map((a) => `${a.name} (${a.format})`).join(', ') : '0'],
-        ['Constraints', sc.constraints.length > 0 ? sc.constraints.map((c) => `${c.ownerObjectName}: ${c.type} → ${c.targetObjectName ?? ''}`).join('; ') : '0'],
-        ['Camera DoF', parsed.cameras.filter((c) => c.dof.enabled).map((c) => `${c.name} f/${c.dof.apertureFstop.toFixed(1)}`).join('; ') || 'None'],
-        ['Compositor', sc.compositor ? `${sc.compositor.enabled ? 'Enabled' : 'Disabled'} (${sc.compositor.nodeTypes.length} nodes)` : 'None'],
-      ],
-    },
-  ];
-
-  binaryInfo.innerHTML = sections
+  auditKpis.innerHTML = [
+    ['Parse / Load', `${Math.round(st.parseMs)} / ${Math.round(loadMs)}ms`],
+    ['Triangles', formatCompact(st.triangleCount)],
+    ['Worker', usedWorker ? 'Off-Thread' : 'Main Thread'],
+    ['Draw Calls', String(m.drawCalls || st.primitiveCount)],
+  ]
     .map(
-      (sec) =>
-        `<div class="kv-section">${sec.title}</div>` +
-        sec.rows.map(([k, v]) => `<div class="kv-row"><span>${k}</span><span>${v}</span></div>`).join(''),
+      ([label, val]) =>
+        `<div class="kpi-card"><div class="kpi-label">${label}</div><div class="kpi-val">${val}</div></div>`,
     )
     .join('');
 
+  const rows: Array<[string, string]> = [
+    ['File', activeFileName],
+    ['Blender Header', `v${parsed.header.version} (${parsed.header.format} ${parsed.header.headerSize}B)`],
+    ['Compression', parsed.header.compression],
+    ['File Size', `${formatBytes(st.inputBytes)} → ${formatBytes(st.uncompressedBytes)}`],
+    ['Color Mgmt', `${sc.colorManagement.viewTransform} (EV ${sc.colorManagement.exposure.toFixed(1)})`],
+    ['Meshes / Prims', `${st.meshCount} unique / ${st.primitiveCount}`],
+    ['Auto-Instanced', `${instancedBatches} batch(es)`],
+    ['Modifiers Eval', String(st.evaluatedModifierCount)],
+    ['Materials', `${st.materialCount} (${st.proceduralMaterialCount} proc)`],
+    ['Packed Images', `${st.packedImageCount} / ${st.imageCount}`],
+    ['Custom Props', String(st.customPropertyCount)],
+    ['Animations', parsed.animations.length > 0 ? parsed.animations.map((a) => `${a.name} (${a.format})`).join(', ') : '0'],
+    ['Cameras / Lights', `${st.cameraCount} cam / ${st.lightCount} light`],
+    ['Constraints', String(sc.constraints.length)],
+  ];
+
+  binaryInfo.innerHTML = rows
+    .map(([k, v]) => `<div class="kv-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`)
+    .join('');
+
+  // Group repeated diagnostics cleanly by (code + modifierType) instead of noisy duplicates
   warnBadge.textContent = String(parsed.warnings.length);
-  warningsList.innerHTML =
-    parsed.warnings.length === 0
-      ? '<div class="empty-state">No warnings — clean native parse!</div>'
-      : parsed.warnings
-          .slice(0, 30)
-          .map((w) => `<div class="warn-card"><div class="warn-code">${w.code}</div><div>${w.message}</div></div>`)
-          .join('');
+  if (parsed.warnings.length === 0) {
+    warningsList.innerHTML = '<div class="empty-state">Zero warnings — 100% clean native parse.</div>';
+    return;
+  }
+
+  const grouped = new Map<string, { code: string; count: number; sample: string; objects: string[] }>();
+  for (const w of parsed.warnings) {
+    const key = `${w.code}:${w.modifierType ?? w.imagePath ?? ''}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count++;
+      if (w.objectName && existing.objects.length < 4) existing.objects.push(w.objectName);
+    } else {
+      grouped.set(key, {
+        code: w.modifierType ? `${w.code} · ${w.modifierType}` : w.code,
+        count: 1,
+        sample: w.message,
+        objects: w.objectName ? [w.objectName] : [],
+      });
+    }
+  }
+
+  warningsList.innerHTML = Array.from(grouped.values())
+    .sort((a, b) => b.count - a.count)
+    .map((g) => {
+      const detail =
+        g.count > 1 && g.objects.length > 0
+          ? `Base geometry preserved on ${g.count} objects (e.g. ${g.objects.slice(0, 3).join(', ')})`
+          : g.sample;
+      return `
+        <div class="diag-item">
+          <div class="diag-head"><span>${escapeHtml(g.code)}</span><span>×${g.count}</span></div>
+          <div class="diag-msg">${escapeHtml(detail)}</div>
+        </div>
+      `;
+    })
+    .join('');
 }
 
 function updateDebugHandle(): void {
@@ -539,14 +694,8 @@ function updateDebugHandle(): void {
   };
 }
 
-// Hide optional beach fixture option when built on GitHub Pages without the 115MB local file
-if (!beachBlendUrl) {
-  const beachOpt = assetSelect.querySelector<HTMLOptionElement>('option[value="beach"]');
-  beachOpt?.remove();
-}
-
 // ---------------------------------------------------------------------------
-// 4. Wire UI Events -> PlugBlendScene Programmable API
+// 4. Wire Interactive Controls & Drag-and-Drop Testbench
 // ---------------------------------------------------------------------------
 async function loadNamedAsset(key: 'scene' | 'beach'): Promise<void> {
   if (key === 'beach' && beachBlendUrl) {
@@ -559,19 +708,60 @@ async function loadNamedAsset(key: 'scene' | 'beach'): Promise<void> {
 }
 
 assetSelect.addEventListener('change', () => {
+  if (assetSelect.value === 'custom') return;
   void loadNamedAsset(assetSelect.value === 'beach' ? 'beach' : 'scene');
 });
 
-presetSelect.addEventListener('change', () => {
-  pbScene.setPerformance(presetSelect.value as PerformancePreset);
-  showToast(`Performance preset: ${presetSelect.value.toUpperCase()}`);
+sceneSelect.addEventListener('change', () => {
+  const idx = Number.parseInt(sceneSelect.value, 10);
+  if (Number.isFinite(idx)) void pbScene.selectScene(idx);
 });
+
+cameraSelect.addEventListener('change', () => {
+  if (cameraSelect.value === 'orbit') pbScene.setCamera('orbit');
+  else pbScene.setCamera(Number.parseInt(cameraSelect.value, 10));
+});
+
+shadingSeg.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-shading]');
+  if (!btn?.dataset.shading) return;
+  shadingSeg.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+  pbScene.setShading(btn.dataset.shading as ShadingMode);
+});
+
+worldSeg.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-world]');
+  if (!btn?.dataset.world) return;
+  worldSeg.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+  pbScene.setWorldMode(btn.dataset.world === 'blender' ? 'blender' : 'studio');
+});
+
+btnFit.addEventListener('click', () => {
+  pbScene.setCamera('orbit');
+  cameraSelect.value = 'orbit';
+  pbScene.frameScene();
+});
+
+btnHud.addEventListener('click', () => {
+  const next = pbScene.toggle('debugHUD');
+  btnHud.classList.toggle('active', next);
+});
+
+btnToggleSidebar.addEventListener('click', () => {
+  sidebar.classList.toggle('collapsed');
+  btnToggleSidebar.classList.toggle('active', !sidebar.classList.contains('collapsed'));
+  pbScene.resize();
+});
+
+btnErrorClose.addEventListener('click', hideError);
+
+outlinerSearch.addEventListener('input', () => renderOutlinerList(outlinerSearch.value));
 
 presetButtons.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-preset]');
   if (!btn?.dataset.preset) return;
   pbScene.setPerformance(btn.dataset.preset as PerformancePreset);
-  showToast(`Performance preset: ${btn.dataset.preset.toUpperCase()}`);
+  showToast(`Preset: ${btn.dataset.preset.toUpperCase()}`);
 });
 
 ctrlDpr.addEventListener('input', () => {
@@ -590,7 +780,6 @@ ctrlFps.addEventListener('change', () => {
 
 ctrlRenderMode.addEventListener('change', () => {
   pbScene.setPerformance({ renderMode: ctrlRenderMode.value as RenderMode });
-  showToast(`Render mode: ${ctrlRenderMode.value}`);
 });
 
 ctrlAutoDpr.addEventListener('change', () => {
@@ -605,63 +794,39 @@ ctrlWorker.addEventListener('change', () => {
   pbScene.setPerformance({ useWorker: ctrlWorker.checked });
 });
 
-// Live Programmable Material Customizer (`scene.setMaterial(...)`)
-customMatSelect.addEventListener('change', () => syncMaterialCustomizer(customMatSelect.value));
-customMatColor.addEventListener('input', () => {
-  if (customMatSelect.value) {
-    pbScene.setMaterial(customMatSelect.value, { color: customMatColor.value });
-  }
-});
-customMatMet.addEventListener('input', () => {
-  const m = Number.parseFloat(customMatMet.value);
-  valMet.textContent = m.toFixed(2);
-  if (customMatSelect.value) pbScene.setMaterial(customMatSelect.value, { metalness: m });
-});
-customMatRough.addEventListener('input', () => {
-  const r = Number.parseFloat(customMatRough.value);
-  valRough.textContent = r.toFixed(2);
-  if (customMatSelect.value) pbScene.setMaterial(customMatSelect.value, { roughness: r });
-});
-
-sceneSelect.addEventListener('change', () => {
-  const idx = Number.parseInt(sceneSelect.value, 10);
-  if (Number.isFinite(idx)) void pbScene.selectScene(idx);
-});
-
-cameraSelect.addEventListener('change', () => {
-  if (cameraSelect.value === 'orbit') {
-    pbScene.setCamera('orbit');
-  } else {
-    pbScene.setCamera(Number.parseInt(cameraSelect.value, 10));
+btnCopyCode.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(codeSnippetEl.textContent ?? '');
+    showToast('Snippet copied to clipboard');
+  } catch {
+    showToast('Select & copy snippet manually');
   }
 });
 
-shadingSelect.addEventListener('change', () => {
-  pbScene.setShading(shadingSelect.value as ShadingMode);
-});
-
-btnFit.addEventListener('click', () => {
-  pbScene.setCamera('orbit');
-  cameraSelect.value = 'orbit';
-  pbScene.frameScene();
-});
-
-btnWorld.addEventListener('click', () => {
-  const next = pbScene.getWorldMode() === 'studio' ? 'blender' : 'studio';
-  pbScene.setWorldMode(next);
-  btnWorld.classList.toggle('active', next === 'blender');
-  showToast(`World mode: ${next === 'blender' ? 'Native Blender World' : 'Studio IBL'}`);
-});
-
-btnHud.addEventListener('click', () => {
-  const next = pbScene.toggle('debugHUD');
-  btnHud.classList.toggle('active', next);
-});
-
-btnToggleSidebar.addEventListener('click', () => {
-  sidebar.classList.toggle('collapsed');
-  btnToggleSidebar.classList.toggle('active', !sidebar.classList.contains('collapsed'));
-  pbScene.resize();
+btnExportReport.addEventListener('click', () => {
+  const asset = pbScene.getAsset();
+  if (!asset) return;
+  const report = {
+    file: activeFileName,
+    usedWorker: asset.usedWorker,
+    loadMs: asset.loadMs,
+    header: asset.parsed.header,
+    stats: asset.parsed.stats,
+    warnings: asset.parsed.warnings,
+    scenes: asset.parsed.scenes.map((s) => ({
+      name: s.name,
+      nodeCount: s.nodes.length,
+      colorManagement: s.colorManagement,
+      collections: s.collections,
+    })),
+  };
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${activeFileName.replace(/[^a-z0-9._-]/gi, '_')}.plugblend-audit.json`;
+  a.click();
+  URL.revokeObjectURL(url);
 });
 
 btnAnimPlay.addEventListener('click', () => {
@@ -670,18 +835,15 @@ btnAnimPlay.addEventListener('click', () => {
   if (anim.playing) {
     pbScene.pauseAnimations();
     btnAnimPlay.textContent = 'Play';
-    btnAnimPlay.classList.remove('active');
   } else {
     pbScene.playAnimation(Number.parseInt(animSelect.value, 10) || 0);
     btnAnimPlay.textContent = 'Pause';
-    btnAnimPlay.classList.add('active');
   }
 });
 
 animSelect.addEventListener('change', () => {
   pbScene.playAnimation(Number.parseInt(animSelect.value, 10) || 0);
   btnAnimPlay.textContent = 'Pause';
-  btnAnimPlay.classList.add('active');
 });
 
 animScrub.addEventListener('input', () => {
@@ -702,11 +864,24 @@ document.querySelectorAll('.tab').forEach((tabBtn) => {
   });
 });
 
-// Local .blend file picker & drag-and-drop (parsed directly in Web Worker!)
+// Local .blend file picker & drag-and-drop testbench (accepts ANY file so error guards are testable too!)
 async function handleLocalFile(file: File): Promise<void> {
   activeFileName = file.name;
-  await pbScene.load(file);
-  showToast(`Loaded ${file.name} natively via Web Worker!`);
+  let customOpt = assetSelect.querySelector<HTMLOptionElement>('option[value="custom"]');
+  if (!customOpt) {
+    customOpt = document.createElement('option');
+    customOpt.value = 'custom';
+    assetSelect.prepend(customOpt);
+  }
+  customOpt.textContent = `Local: ${file.name}`;
+  assetSelect.value = 'custom';
+
+  try {
+    const asset = await pbScene.load(file);
+    showToast(`Loaded ${file.name} (${formatCompact(asset.parsed.stats.triangleCount)} tris)`);
+  } catch {
+    // Actionable error banner already shown by pbScene.on('error')
+  }
 }
 
 fileInput.addEventListener('change', () => {
@@ -715,24 +890,38 @@ fileInput.addEventListener('change', () => {
   fileInput.value = '';
 });
 
-window.addEventListener('dragover', (e) => {
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
   e.preventDefault();
+  dragDepth++;
   dropOverlay.classList.remove('hidden');
 });
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+});
 window.addEventListener('dragleave', (e) => {
-  if (e.relatedTarget === null) dropOverlay.classList.add('hidden');
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.classList.add('hidden');
 });
 window.addEventListener('drop', (e) => {
   e.preventDefault();
+  dragDepth = 0;
   dropOverlay.classList.add('hidden');
   const f = e.dataTransfer?.files?.[0];
-  if (f && f.name.toLowerCase().endsWith('.blend')) void handleLocalFile(f);
-  else if (f) showToast('Please drop a .blend file');
+  if (f) void handleLocalFile(f);
 });
 
 window.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
   if (e.key === 'f' || e.key === 'F') btnFit.click();
+  else if (e.key === 'i' || e.key === 'I') btnToggleSidebar.click();
+  else if (e.key === 'h' || e.key === 'H') btnHud.click();
+  else if (e.key === ' ' && !animBar.classList.contains('hidden')) {
+    e.preventDefault();
+    btnAnimPlay.click();
+  }
 });
 
-// Load user's Blender 5.0 scene.blend (Bugatti Tourbillon) by default!
+// Boot directly with the included Blender 5.0 Bugatti Tourbillon showcase asset
 void loadNamedAsset('scene');

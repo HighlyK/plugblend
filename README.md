@@ -1,10 +1,28 @@
-# PlugBlend (`plugblend`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo-wordmark-light.svg" />
+    <img alt="PlugBlend — Native .blend for JavaScript, Zero GLB" src="./assets/logo-wordmark-dark.svg" width="320" />
+  </picture>
+</p>
 
-> **PlugBlend** — *Plug native `.blend` files directly into the web. Zero GLB conversion.*
+<p align="center">
+  <strong>Plug native <code>.blend</code> files directly into the web. Zero GLB conversion.</strong>
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
-[![Zero GLB](https://img.shields.io/badge/pipeline-Zero%20GLB%20%2F%20Native%20.blend-10b981.svg)](#architecture--multi-entry-exports)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x%20Strict-3178c6.svg)](#installation)
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-ea7600.svg" alt="License: MIT" /></a>
+  <a href="https://www.npmjs.com/package/plugblend"><img src="https://img.shields.io/npm/v/plugblend?color=f7df1e&labelColor=121318" alt="npm version" /></a>
+  <a href="#key-highlights"><img src="https://img.shields.io/badge/pipeline-Zero%20GLB%20%2F%20Native%20.blend-10b981.svg" alt="Zero GLB" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/TypeScript-5.x%20Strict-2e86de.svg" alt="TypeScript" /></a>
+</p>
+
+<p align="center">
+  <a href="https://highlyk.github.io/plugblend/"><strong>Live Interactive Demo &amp; Testbench</strong></a> ·
+  <a href="./docs/DEVELOPER_GUIDE.md"><strong>Developer Guide</strong></a> ·
+  <a href="./docs/AI_AGENT_MANUAL.md"><strong>AI Agent Manual</strong></a> ·
+  <a href="./llms.txt"><strong>llms.txt</strong></a>
+</p>
 
 **PlugBlend** is a production-ready, open-source TypeScript/JavaScript 3D web library that parses native Blender (`.blend`) binary files directly in the browser via **Web Workers** and **zero-copy Transferable `ArrayBuffer`s**—with **no `.glb`/`.gltf` export step**, **no `GLTFLoader`**, and **no local Blender binary or server**.
 
@@ -264,6 +282,16 @@ PlugBlend parses real `.blend` binaries dynamically via `DNA1` SDNA schemas (Ble
 - **Advanced Rigging, Drivers, NLA Blending & Full IK Solvers:** Extensible via `AnimationRigAdapter`.
 - **ACES / Wide-Gamut LUTs & Custom Volumetric World Shaders:** Extensible via `WorldEnvironmentAdapter`.
 - **Full Procedural Geometry Nodes Evaluation:** Extensible via `GeometryNodeHook` (core handles basic point-distribution instancing and preserves base mesh otherwise).
+
+---
+
+## Documentation & AI Agent Manuals
+
+Both human developers and AI coding agents get full documentation bundled directly inside the npm package (`node_modules/plugblend/`):
+
+- **[Developer Guide (`docs/DEVELOPER_GUIDE.md`)](./docs/DEVELOPER_GUIDE.md)** — Bundler setup (Vite/Next.js/Webpack), React/R3F integration, escape hatches, Custom Properties, performance tuning, error handling, extension plugins, and Blender artist checklist.
+- **[AI Agent Manual (`docs/AI_AGENT_MANUAL.md`)](./docs/AI_AGENT_MANUAL.md)** — Decision trees, non-negotiable rules, verified framework templates, and troubleshooting table for coding agents (Antigravity, Cursor, Claude Code, Copilot, Windsurf).
+- **[`llms.txt`](./llms.txt)** — Compact LLM-ready API index and copy-paste reference shipped at the package root.
 
 ---
 
