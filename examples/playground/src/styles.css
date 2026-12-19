@@ -75,14 +75,35 @@ body,
 }
 
 .brand-mark {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: block;
   flex: none;
 }
 
 .brand-name {
-  font-size: 13.5px;
+  font-size: 14px;
+  font-weight: 700;
   color: var(--text);
+  letter-spacing: -0.025em;
+}
+
+.brand-accent {
+  color: #ea7600;
+}
+
+.brand-js {
+  font-family: var(--sans);
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 2px 3.5px;
+  border-radius: 3px;
+  background: #f7df1e;
+  color: #111318;
+  transform: translateY(-3px);
+  margin-left: -3px;
 }
 
 .brand-ver {

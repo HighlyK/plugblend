@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-wordmark-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/logo-wordmark-light.svg" />
-    <img alt="PlugBlend — Native .blend for JavaScript, Zero GLB" src="./assets/logo-wordmark-dark.svg" width="320" />
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-wordmark-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo-wordmark-light.png" />
+    <img alt="PlugBlend — Native .blend for JavaScript, Zero GLB" src="./assets/logo-wordmark-dark.png" width="380" />
   </picture>
 </p>
 

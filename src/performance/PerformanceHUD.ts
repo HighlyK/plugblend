@@ -43,14 +43,16 @@ export class PerformanceHUD {
     el.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;padding-bottom:5px;border-bottom:1px solid rgba(148,163,184,0.18)">
         <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;letter-spacing:0.04em;color:#f3f4f6">
-          <svg width="14" height="14" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-            <rect x="2" y="2" width="60" height="60" rx="14" fill="#121318" stroke="#2D313E" stroke-width="2"/>
-            <g stroke="#EA7600" stroke-width="5.2" stroke-linecap="round">
-              <line x1="17.2" y1="19.6" x2="10.4" y2="14.2"/><line x1="14.5" y1="27" x2="8.2" y2="27"/><line x1="17.2" y1="34.4" x2="10.4" y2="39.8"/>
-              <circle cx="27" cy="27" r="12.2" fill="none"/>
+          <svg width="15" height="15" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" fill="#12141B" stroke="#2D313E" stroke-width="2"/>
+            <circle cx="34.5" cy="32" r="15.5" stroke="#F07C12" stroke-width="7.2"/>
+            <circle cx="34.5" cy="32" r="7.2" fill="#20B8FF"/>
+            <g transform="rotate(-24 18 30)">
+              <rect x="8.5" y="24.2" width="6.2" height="2.6" rx="1.3" fill="#FFA434"/>
+              <rect x="8.5" y="30.2" width="6.2" height="2.6" rx="1.3" fill="#F07C12"/>
+              <rect x="13.8" y="21.4" width="3.4" height="14.2" rx="1.6" fill="#FF9824"/>
+              <path d="M17.2 22.8H19.4C22.2 22.8 24.4 25.0 24.4 27.8V29.2C24.4 32.0 22.2 34.2 19.4 34.2H17.2V22.8Z" fill="#F07C12"/>
             </g>
-            <circle cx="27" cy="27" r="5" fill="#2E86DE"/>
-            <rect x="34.5" y="35.5" width="23.5" height="22.5" rx="5.5" fill="#F7DF1E" stroke="#121318" stroke-width="2.6"/>
           </svg>
           PLUGBLEND HUD
         </span>

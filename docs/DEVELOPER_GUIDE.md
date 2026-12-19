@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="../assets/logo.svg" alt="PlugBlend Logo" width="44" align="absmiddle" />
+  <img src="../assets/logo-64.png" alt="PlugBlend Logo" width="44" align="absmiddle" />
   &nbsp;<strong>PlugBlend — Developer Guide</strong>
 </p>
 
