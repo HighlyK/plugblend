@@ -75,12 +75,14 @@ function decodeIdPropertyValue(
       const maxLen = Math.min(len, blk.size);
       // Subtype 1 is IDP_STRING_SUB_BYTE (raw byte array); subtype 0 is UTF-8 C string
       if (subtype === 1) {
-        const out: number[] = [];
         const cap = Math.min(maxLen, MAX_ARRAY_PREVIEW);
-        for (let i = 0; i < cap; i++) out.push(file.bytes[blk.dataOffset + i]);
+        const slice = file.source.readBytes(blk.dataOffset, cap);
+        const out: number[] = new Array(cap);
+        for (let i = 0; i < cap; i++) out[i] = slice[i];
         return out;
       }
-      return readNullTerminatedUtf8(file.bytes, blk.dataOffset, maxLen);
+      const slice = file.source.readBytes(blk.dataOffset, maxLen);
+      return readNullTerminatedUtf8(slice, 0, maxLen);
     }
 
     case IDP_ARRAY: {
@@ -90,20 +92,23 @@ function decodeIdPropertyValue(
       if (!blk) return [];
       const count = Math.min(len, MAX_ARRAY_PREVIEW);
       const out: BlendCustomPropertyValue[] = [];
-      const base = blk.dataOffset;
 
       if (subtype === IDP_INT) {
         const safe = Math.min(count, Math.floor(blk.size / 4));
-        for (let i = 0; i < safe; i++) out.push(file.view.getInt32(base + i * 4, littleEndian));
+        const { view, offset: o } = file.source.sliceView(blk.dataOffset, safe * 4);
+        for (let i = 0; i < safe; i++) out.push(view.getInt32(o + i * 4, littleEndian));
       } else if (subtype === IDP_FLOAT) {
         const safe = Math.min(count, Math.floor(blk.size / 4));
-        for (let i = 0; i < safe; i++) out.push(file.view.getFloat32(base + i * 4, littleEndian));
+        const { view, offset: o } = file.source.sliceView(blk.dataOffset, safe * 4);
+        for (let i = 0; i < safe; i++) out.push(view.getFloat32(o + i * 4, littleEndian));
       } else if (subtype === IDP_DOUBLE) {
         const safe = Math.min(count, Math.floor(blk.size / 8));
-        for (let i = 0; i < safe; i++) out.push(file.view.getFloat64(base + i * 8, littleEndian));
+        const { view, offset: o } = file.source.sliceView(blk.dataOffset, safe * 8);
+        for (let i = 0; i < safe; i++) out.push(view.getFloat64(o + i * 8, littleEndian));
       } else if (subtype === IDP_BOOLEAN) {
         const safe = Math.min(count, blk.size);
-        for (let i = 0; i < safe; i++) out.push(file.bytes[base + i] !== 0);
+        const slice = file.source.readBytes(blk.dataOffset, safe);
+        for (let i = 0; i < safe; i++) out.push(slice[i] !== 0);
       }
       return out;
     }

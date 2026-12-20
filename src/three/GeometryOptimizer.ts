@@ -71,6 +71,36 @@ export class GeometryOptimizer {
       geom.setAttribute('skinWeight', new THREE.BufferAttribute(prim.weights, 4));
     }
 
+    // Bind Blender 5.x custom point attributes (e.g. `Group2`, `rest_position`) and shader attribute bridges
+    if (prim.customAttributes) {
+      for (const [attrName, attrData] of Object.entries(prim.customAttributes)) {
+        if (attrData.array && attrData.array.length > 0) {
+          geom.setAttribute(attrName, new THREE.BufferAttribute(attrData.array, attrData.itemSize));
+        }
+      }
+      const vCount = prim.positions.length / 3;
+      if (prim.customAttributes['Group2'] || prim.customAttributes['rest_position']) {
+        const stretch = new Float32Array(vCount);
+        const stretchAttr = new THREE.BufferAttribute(stretch, 1);
+        stretchAttr.setUsage(THREE.DynamicDrawUsage);
+        geom.setAttribute('aBlendStretch', stretchAttr);
+
+        const group2Src = prim.customAttributes['Group2']?.array;
+        const g2Arr = new Float32Array(vCount);
+        if (group2Src && group2Src.length >= vCount) {
+          g2Arr.set(group2Src.subarray(0, vCount));
+        } else {
+          g2Arr.fill(1.0);
+        }
+        geom.setAttribute('aBlendGroup2', new THREE.BufferAttribute(g2Arr, 1));
+
+        const borderArr = new Float32Array(vCount);
+        const borderAttr = new THREE.BufferAttribute(borderArr, 1);
+        borderAttr.setUsage(THREE.DynamicDrawUsage);
+        geom.setAttribute('aBlendBorder', borderAttr);
+      }
+    }
+
     geom.setIndex(new THREE.BufferAttribute(prim.indices, 1));
 
     // Native Shape Keys -> Three.js morphAttributes (zero glTF!)

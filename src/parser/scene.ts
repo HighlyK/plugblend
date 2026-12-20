@@ -4,6 +4,7 @@ import { extractColorManagement, extractTimelineInfo } from './color-management.
 import {
   composeBlenderLocalMatrix,
   isValidAffineMatrix,
+  mat4Identity,
   mat4Invert,
   mat4Multiply,
 } from '../utils/math.js';
@@ -12,6 +13,7 @@ import { extractIdCustomProperties } from './properties.js';
 import { extractPoseChannels } from './rigging.js';
 import { readBlockStruct, readPointerArray, readPointerStruct, resolveBlock } from './sdna.js';
 import type {
+  BlendArmatureData,
   BlendCollectionInfo,
   BlendFile,
   BlendModifierInfo,
@@ -30,6 +32,7 @@ const OBJECT_TYPE_MAP: Record<number, string> = {
   10: 'LIGHT',
   11: 'CAMERA',
   12: 'SPEAKER',
+  13: 'LIGHTPROBE',
   22: 'LATTICE',
   25: 'ARMATURE',
   26: 'GPENCIL',
@@ -39,7 +42,24 @@ const OBJECT_TYPE_MAP: Record<number, string> = {
   30: 'VOLUME',
 };
 
-export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
+const OB_HIDE_VIEWPORT = 1;
+const OB_HIDE_RENDER = 4;
+const OB_HIDE_CAMERA = 8;
+const PARBONE = 4;
+
+function isNonZeroVec3(v: number[]): boolean {
+  return v.length === 3 && (Math.abs(v[0]) > 1e-8 || Math.abs(v[1]) > 1e-8 || Math.abs(v[2]) > 1e-8);
+}
+
+/**
+ * Extracts all `OB` blocks and computes exact Blender world & local matrices across
+ * all Blender versions (2.4x–5.3+), including Blender 5.2+ where `Object.obmat` was
+ * removed from DNA and world transforms MUST be resolved via `M_parent * parentinv * TRS`.
+ */
+export function extractObjects(
+  file: BlendFile,
+  armatures?: Map<bigint, BlendArmatureData>,
+): Map<bigint, BlendObjectData> {
   const objects = new Map<bigint, BlendObjectData>();
   const obBlocks = file.blocksByCode.get('OB') ?? [];
 
@@ -52,6 +72,9 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
     const type = OBJECT_TYPE_MAP[typeCode] ?? `TYPE_${typeCode}`;
     const dataAddress = ob.ptr('data');
     const parentAddress = ob.ptr('parent');
+    const partype = ob.int('partype', 0) & 0xf;
+    const parsubstr = ob.string('parsubstr');
+    const transflag = ob.int('transflag', 0);
     const instanceCollectionAddress = ob.ptr('instance_collection') || ob.ptr('dup_group');
 
     const loc = ob.floatArray('loc');
@@ -63,8 +86,14 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
     const rotAxis = ob.floatArray('rotAxis');
     const rotAngle = ob.float('rotAngle', 0);
     const rotMode = ob.int('rotmode', 1);
-    const scale = ob.has('scale') ? ob.floatArray('scale') : ob.floatArray('size');
-    const dscale = ob.has('dscale') ? ob.floatArray('dscale') : [1, 1, 1];
+    const rawScale = ob.has('scale') ? ob.floatArray('scale') : ob.floatArray('size');
+    const rawDscale = ob.has('dscale')
+      ? ob.floatArray('dscale')
+      : ob.has('dsize')
+        ? ob.floatArray('dsize')
+        : [1, 1, 1];
+    // Guard against uninitialized zero `dscale` in legacy files
+    const dscale = isNonZeroVec3(rawDscale) ? rawDscale : [1, 1, 1];
 
     const composedLocal = composeBlenderLocalMatrix({
       loc: loc.length === 3 ? loc : [0, 0, 0],
@@ -76,11 +105,15 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
       rotAxis: rotAxis.length === 3 ? rotAxis : [0, 0, 1],
       rotAngle,
       rotMode,
-      scale: scale.length === 3 ? scale : [1, 1, 1],
-      dscale: dscale.length === 3 ? dscale : [1, 1, 1],
+      scale: rawScale.length === 3 ? rawScale : [1, 1, 1],
+      dscale,
     });
 
-    const rawObmat = ob.floatArray('obmat');
+    const rawParentInv = ob.floatArray('parentinv');
+    const hasValidParentInv = isValidAffineMatrix(rawParentInv);
+    const parentInvBlender = hasValidParentInv ? rawParentInv : mat4Identity();
+
+    const rawObmat = ob.has('obmat') ? ob.floatArray('obmat') : [];
     const hasValidObmat = isValidAffineMatrix(rawObmat);
     const matrixWorldBlender = hasValidObmat ? rawObmat : composedLocal;
 
@@ -93,16 +126,21 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
       const mbBlock = resolveBlock(file, matbitsAddr, ob.ownerAddress);
       if (mbBlock) {
         const count = Math.min(totcol, mbBlock.size);
-        for (let i = 0; i < count; i++) materialBits.push(file.bytes[mbBlock.dataOffset + i]);
+        const mbSlice = file.source.readBytes(mbBlock.dataOffset, count);
+        for (let i = 0; i < count; i++) materialBits.push(mbSlice[i]);
       }
     }
 
     const visFlag = ob.has('visibility_flag')
       ? ob.uint('visibility_flag', 0)
       : ob.uint('restrictflag', 0);
-    const visibleViewport = (visFlag & 1) === 0;
-    const visibleRender = (visFlag & 4) === 0;
-    const hidden = !visibleViewport && !visibleRender;
+    const visibleViewport = (visFlag & OB_HIDE_VIEWPORT) === 0;
+    const visibleRender = (visFlag & OB_HIDE_RENDER) === 0;
+    const hiddenFromCamera =
+      (type === 'MESH' || type === 'CURVE' || type === 'FONT' || type === 'SURF') &&
+      (visFlag & OB_HIDE_CAMERA) !== 0;
+    // Hide objects disabled for render, hidden in both viewport & render, or camera-invisible guide/blocker meshes
+    const hidden = !visibleRender || (!visibleViewport && !visibleRender) || hiddenFromCamera;
     const customProperties = extractIdCustomProperties(file, ob);
 
     const vertexGroupNames = ob
@@ -149,10 +187,16 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
       typeCode,
       dataAddress,
       parentAddress,
+      parentInvBlender,
+      hasValidParentInv,
+      partype,
+      parsubstr,
+      transflag,
       armatureAddress,
       instanceCollectionAddress,
       matrixWorldBlender,
       matrixLocalBlender: composedLocal,
+      composedLocalBlender: composedLocal,
       hasValidObmat,
       materialOverrides,
       materialBits,
@@ -169,6 +213,59 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
     });
   }
 
+  // Pass 2: Topological exact Blender world-matrix resolution for Blender 5.2+ (no saved `obmat`)
+  // and any object missing a valid `obmat`. Formula: M_world = M_parent_world * M_bone? * parentinv * TRS_local
+  const resolvedWorld = new Map<bigint, number[]>();
+  const visiting = new Set<bigint>();
+
+  const resolveWorldMatrix = (addr: bigint): number[] => {
+    const cached = resolvedWorld.get(addr);
+    if (cached) return cached;
+    const obj = objects.get(addr);
+    if (!obj) return mat4Identity();
+
+    if (obj.hasValidObmat) {
+      resolvedWorld.set(addr, obj.matrixWorldBlender);
+      return obj.matrixWorldBlender;
+    }
+
+    if (obj.parentAddress === 0n || visiting.has(addr)) {
+      resolvedWorld.set(addr, obj.composedLocalBlender);
+      return obj.composedLocalBlender;
+    }
+
+    const parent = objects.get(obj.parentAddress);
+    if (!parent) {
+      resolvedWorld.set(addr, obj.composedLocalBlender);
+      return obj.composedLocalBlender;
+    }
+
+    visiting.add(addr);
+    let parentWorld = resolveWorldMatrix(obj.parentAddress);
+    visiting.delete(addr);
+
+    // Handle bone parenting (`partype === PARBONE` = 4): multiply by bone posed/arm matrix
+    if (obj.partype === PARBONE && obj.parsubstr && parent.type === 'ARMATURE') {
+      const poseCh = parent.poseChannels.get(obj.parsubstr);
+      if (poseCh && isValidAffineMatrix(poseCh.poseMatrixBlender)) {
+        parentWorld = mat4Multiply(parentWorld, poseCh.poseMatrixBlender);
+      } else if (armatures) {
+        const arm = armatures.get(parent.dataAddress);
+        const bone = arm?.bones.find((b) => b.name === obj.parsubstr);
+        if (bone && isValidAffineMatrix(bone.armMatrixBlender)) {
+          parentWorld = mat4Multiply(parentWorld, bone.armMatrixBlender);
+        }
+      }
+    }
+
+    const localWithInv = obj.hasValidParentInv
+      ? mat4Multiply(obj.parentInvBlender, obj.composedLocalBlender)
+      : obj.composedLocalBlender;
+    const world = mat4Multiply(parentWorld, localWithInv);
+    resolvedWorld.set(addr, world);
+    return world;
+  };
+
   for (const obj of objects.values()) {
     if (obj.armatureAddress === 0n && obj.parentAddress !== 0n) {
       const parent = objects.get(obj.parentAddress);
@@ -177,15 +274,20 @@ export function extractObjects(file: BlendFile): Map<bigint, BlendObjectData> {
       }
     }
 
+    obj.matrixWorldBlender = resolveWorldMatrix(obj.address);
+
     if (obj.parentAddress !== 0n) {
       const parent = objects.get(obj.parentAddress);
-      if (parent && obj.hasValidObmat && parent.hasValidObmat) {
-        const invParent = mat4Invert(parent.matrixWorldBlender);
+      if (parent) {
+        const parentWorld = resolveWorldMatrix(parent.address);
+        const invParent = mat4Invert(parentWorld);
         if (invParent) {
           obj.matrixLocalBlender = mat4Multiply(invParent, obj.matrixWorldBlender);
+        } else if (obj.hasValidParentInv) {
+          obj.matrixLocalBlender = mat4Multiply(obj.parentInvBlender, obj.composedLocalBlender);
         }
       }
-    } else if (obj.hasValidObmat) {
+    } else {
       obj.matrixLocalBlender = obj.matrixWorldBlender;
     }
   }

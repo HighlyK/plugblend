@@ -12,10 +12,10 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/plugblend"><img src="https://img.shields.io/npm/v/plugblend?color=ea7600&labelColor=121318" alt="npm version" /></a>
-  <a href="https://www.npmjs.com/package/plugblend"><img src="https://img.shields.io/npm/dm/plugblend?color=2e86de&labelColor=121318" alt="npm downloads" /></a>
-  <a href="https://github.com/HighlyK/plugblend/actions/workflows/ci.yml"><img src="https://github.com/HighlyK/plugblend/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-f7df1e?labelColor=121318" alt="MIT License" /></a>
+  <a href="https://www.npmjs.com/package/plugblend"><img src="https://img.shields.io/npm/v/plugblend?style=flat-square&logo=npm&logoColor=white&label=npm&color=cb3837&labelColor=121318" alt="npm version" /></a>
+  <a href="https://www.npmjs.com/package/plugblend"><img src="https://img.shields.io/npm/dm/plugblend?style=flat-square&logo=npm&logoColor=white&label=downloads&color=ea7600&labelColor=121318" alt="npm downloads" /></a>
+  <a href="https://github.com/HighlyK/plugblend/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/HighlyK/plugblend/ci.yml?style=flat-square&logo=github&label=CI&labelColor=121318" alt="CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-f7df1e?style=flat-square&labelColor=121318" alt="MIT License" /></a>
 </p>
 
 <p align="center">
@@ -190,19 +190,20 @@ registerMaterialNodeTranslator({
 
 ## Compatibility Matrix
 
-PlugBlend resolves Blender structs dynamically from each file's embedded `DNA1` schema (tested across Blender 2.7x through 5.0+). Here is an honest look at what works today and where fallbacks apply:
+PlugBlend resolves Blender structs dynamically from each file's embedded `DNA1` schema (tested across Blender 2.7x through **5.3+**, including official 321 MB / 1.73 GB production splash scenes). Here is an honest look at what works today and where fallbacks apply:
 
-### Supported in v1.0
-- **Geometry:** Legacy `MVert`/`MLoop`/`MPoly`, Blender 3.6–4.x `CustomDataLayer` SoA, and Blender 5.0+ `AttributeStorage` + per-ID `DATA` scoping.
-- **Scene Graph:** Parent-child transforms (Blender Z-up → Web Y-up), Collections, visibility/render flags, and **Custom Properties** (`ID.properties` → `userData.customProperties`).
-- **Materials:** Principled BSDF (`Base Color`, `Metallic`, `Roughness`, `Normal`, `Emission`, `Transmission`, `IOR`, `Clearcoat`, `Alpha`), `ShaderNodeGroup` unwrapping, and packed textures.
-- **Cameras & Lights:** Perspective/Orthographic cameras (focal length, sensor fit, clip planes, DoF) + Point, Spot, Sun, and Area (`RectAreaLight`) lights.
-- **Runtime:** Off-main-thread Web Worker + zero-copy Transferables, Vite plugin + `.blend` HMR, auto-instancing, 9 toggles, performance presets, adaptive DPR, and `.dispose()`.
+### Supported
+- **Geometry & Large Files (300 MB+ / 1.7 GB+):** Legacy `MVert`/`MLoop`/`MPoly`, Blender 3.6–4.x `CustomDataLayer` SoA, Blender 5.0–5.3 `AttributeStorage` + per-ID `DATA` scoping, and paged **Seekable Zstd** virtual streaming (`SeekableZstdByteSource` with 64 MB LRU frame cache).
+- **Scene Graph:** Topological world-matrix resolution (`M_parent * M_bone? * parentinv * TRS` even when `obmat` is omitted in Blender 5.2+), Collections, Collection Instances, visibility/render flags, and **Custom Properties** (`ID.properties` → `userData.customProperties`).
+- **Materials & Procedural Shaders:** Principled BSDF (`Base Color`, `Metallic`, `Roughness`, `Normal`, `Emission`, `Transmission`, `IOR`, `Clearcoat`, `Alpha`), `ShaderNodeGroup` unwrapping, Volume-only hiding, and SSA-memoized GLSL shader compilation (`Math` 0..40, `VectorMath` 0..27 incl. `REFRACT`/`WRAP`/`POWER`, `Gradient`, `Noise`/`Voronoi`, `ColorRamp`, `MapRange`, `Mix`/`MixRGB`, `ObjectInfo`, `NewGeometry`, `Attribute`).
+- **Textures:** Embedded `PackedFile` **PNG, JPEG, WebP, TIFF (pure-TS decoder), HDR, and OpenEXR** decode directly with automatic `maxTextureSize` downscaling.
+- **Cameras & Lights:** Perspective/Orthographic cameras (focal length, sensor fit, clip planes, DoF) + Point, Spot, Sun, and Area (`RectAreaLight`) lights + Blender `AgX`/`ACES 1.3`/`Filmic` color management.
+- **Performance & Runtime:** Off-main-thread Web Worker + zero-copy Transferables, **view-dependent frustum streaming** (`StreamingManager`), **lossless close-up `THREE.LOD`** (`MeshSimplifier`), auto-instancing with global triangle budgets, Vite plugin + `.blend` HMR, 9 live toggles, performance presets, adaptive DPR, and strict `.dispose()`.
 
 ### Partial / Graceful Fallback
-- **Compression:** Uncompressed (`BLENDER`), Gzip (`DecompressionStream` / `fflate`), and Zstandard (`fzstd` or pluggable `decompressZstd` hook). Invalid/unsupported files throw typed `PlugBlendError` subclasses with hints instead of corrupting buffers.
-- **Textures:** Embedded `PackedFile` PNG/JPEG/WebP/HDR/EXR decode directly; un-packed external paths log `MISSING_EXTERNAL_TEXTURE` warnings and keep base colors intact.
-- **Modifiers & Animations:** Evaluates `Mirror`, `Array`, `Solidify`, `Subsurf`, `Displace`, and basic Geometry Nodes instancing in pure TypeScript + legacy & 4.4–5.0 Slotted Action F-Curves. Unsupported modifiers (e.g. `Bevel`, `Boolean`) preserve base mesh and report clean warnings.
+- **Compression:** Uncompressed (`BLENDER`), Gzip (`DecompressionStream` / `fflate`), and Zstandard / Seekable Zstandard (`fzstd` or pluggable `decompressZstd` hook). Invalid/unsupported files throw typed `PlugBlendError` subclasses with hints instead of corrupting buffers.
+- **External Textures:** Un-packed external file paths log `MISSING_EXTERNAL_TEXTURE` warnings and keep base PBR colors intact.
+- **Modifiers, Physics & Animations:** Evaluates `Mirror`, `Array`, `Solidify`, `Subsurf`, `Displace`, `SimpleDeform`, `Weld`, `WeightedNormal`, `ParticleSystem` surface scattering, live Geometry Nodes Cloth Dynamics + Tearing, and legacy + Blender 4.4–5.3 Slotted Action F-Curves. Unsupported destructive modifiers (e.g. `Bevel`, `Boolean`) or complex procedural Geometry Nodes generators preserve base geometry cleanly and report grouped diagnostics.
 
 ### Roadmap (Extension Hooks Ready)
 - Arbitrary Cycles/EEVEE shader node graphs (`MaterialNodeTranslator`)

@@ -18,6 +18,7 @@ export class AnimationController {
   public playing = false;
 
   private activeAction: THREE.AnimationAction | null = null;
+  private activeActions: THREE.AnimationAction[] = [];
   private activeIndex = -1;
   private speed = 1.0;
 
@@ -27,9 +28,45 @@ export class AnimationController {
     if (clips.length > 0) {
       this.activeIndex = 0;
       this.activeAction = this.mixer.clipAction(clips[0]);
+      this.activeActions = [this.activeAction];
       this.activeAction.play();
       this.mixer.update(0);
     }
+  }
+
+  /**
+   * Plays all scene object action clips simultaneously (matching Blender's timeline playback
+   * where multiple objects each own an active Action, e.g. CameraAction + EmptyAction).
+   */
+  playAll(opts: PlayAnimationOptions = {}): THREE.AnimationAction[] {
+    if (this.clips.length === 0) return [];
+    this.mixer.stopAllAction();
+    this.activeActions = [];
+    this.speed = opts.speed ?? this.speed;
+    let longestIdx = 0;
+    let longestDur = -1;
+
+    for (let i = 0; i < this.clips.length; i++) {
+      const clip = this.clips[i];
+      const action = this.mixer.clipAction(clip);
+      action.setLoop(opts.loop ?? THREE.LoopRepeat, Infinity);
+      action.timeScale = this.speed;
+      action.reset().play();
+      if (opts.startTime !== undefined) {
+        action.time = Math.max(0, Math.min(clip.duration, opts.startTime));
+      }
+      this.activeActions.push(action);
+      if (clip.duration > longestDur) {
+        longestDur = clip.duration;
+        longestIdx = i;
+      }
+    }
+
+    this.activeIndex = longestIdx;
+    this.activeAction = this.activeActions[longestIdx] ?? null;
+    this.playing = true;
+    this.mixer.update(0);
+    return this.activeActions;
   }
 
   get clipCount(): number {
@@ -81,6 +118,7 @@ export class AnimationController {
     }
 
     this.activeAction = nextAction;
+    this.activeActions = [nextAction];
     this.activeIndex = idx;
     this.playing = true;
     this.mixer.update(0);
@@ -97,11 +135,15 @@ export class AnimationController {
 
   setSpeed(rate: number): void {
     this.speed = rate;
-    if (this.activeAction) this.activeAction.timeScale = rate;
+    for (const act of this.activeActions) act.timeScale = rate;
   }
 
   seek(seconds: number): void {
     if (!this.activeAction || !this.activeClip) return;
+    for (const act of this.activeActions) {
+      const dur = act.getClip().duration;
+      act.time = dur > 0 ? Math.max(0, Math.min(dur, seconds % Math.max(dur, 1e-4))) : 0;
+    }
     this.activeAction.time = Math.max(0, Math.min(this.activeClip.duration, seconds));
     this.mixer.update(0);
   }

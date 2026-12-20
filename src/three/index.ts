@@ -14,6 +14,13 @@ export {
   type BuiltPrimitiveGeometry,
 } from './GeometryOptimizer.js';
 export { MaterialBuilder, type MaterialBuildOptions } from './MaterialBuilder.js';
+export {
+  buildAdaptiveMeshOrLod,
+  getGeometryTriangleCount,
+  simplifyBufferGeometry,
+  type AdaptiveLodOptions,
+  type SimplifyOptions,
+} from './MeshSimplifier.js';
 export { PostProcessingManager } from './PostProcessingManager.js';
 export {
   buildThreeSceneFromParsed,

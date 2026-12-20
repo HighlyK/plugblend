@@ -5,7 +5,7 @@ import {
   mat4Invert,
   mat4Multiply,
 } from '../utils/math.js';
-import { readBlockStruct, readPointerStruct, type StructReader } from './sdna.js';
+import { readBlockStruct, readPointerStruct, resolveBlock, type StructReader } from './sdna.js';
 import type {
   BlendArmatureData,
   BlendBoneData,
@@ -206,36 +206,39 @@ export function extractMeshDeformWeights(
 
   const weightsPerVert: BlendDeformWeightEntry[][] = new Array(totVert);
   let hasAnyWeight = false;
+  const owner = meshReader.ownerAddress;
+  const { view: dvView, offset: dvBase } = file.source.sliceView(dvBlock.dataOffset, count * dvStruct.size);
 
   for (let v = 0; v < totVert; v++) {
     if (v >= count) {
       weightsPerVert[v] = [];
       continue;
     }
-    const base = dvBlock.dataOffset + v * dvStruct.size;
+    const base = dvBase + v * dvStruct.size;
     const dwAddr =
       ptrSize === 8
-        ? file.view.getBigUint64(base + dwPtrOff, le)
-        : BigInt(file.view.getUint32(base + dwPtrOff, le));
-    const totWeight = file.view.getInt32(base + totWeightOff, le);
+        ? dvView.getBigUint64(base + dwPtrOff, le)
+        : BigInt(dvView.getUint32(base + dwPtrOff, le));
+    const totWeight = dvView.getInt32(base + totWeightOff, le);
 
     if (dwAddr === 0n || totWeight <= 0) {
       weightsPerVert[v] = [];
       continue;
     }
 
-    const dwBlock = file.blockByAddress.get(dwAddr);
+    const dwBlock = resolveBlock(file, dwAddr, owner);
     if (!dwBlock) {
       weightsPerVert[v] = [];
       continue;
     }
 
     const actualW = Math.min(totWeight, Math.floor(dwBlock.size / dwStride));
+    const { view: dwView, offset: dwBase } = file.source.sliceView(dwBlock.dataOffset, actualW * dwStride);
     const entries: BlendDeformWeightEntry[] = [];
     for (let k = 0; k < actualW; k++) {
-      const wo = dwBlock.dataOffset + k * dwStride;
-      const groupIndex = file.view.getInt32(wo + defNrOff, le);
-      const weight = file.view.getFloat32(wo + weightOff, le);
+      const wo = dwBase + k * dwStride;
+      const groupIndex = dwView.getInt32(wo + defNrOff, le);
+      const weight = dwView.getFloat32(wo + weightOff, le);
       if (groupIndex >= 0 && weight > 1e-6) {
         entries.push({ groupIndex, weight });
         hasAnyWeight = true;
@@ -265,14 +268,11 @@ export function extractMeshShapeKeys(
   if (keyBlocks.length <= 1) return [];
 
   const le = file.header.endianness === 'little';
-  const offsetToAddr = new Map<number, bigint>();
-  for (const b of file.blocks) offsetToAddr.set(b.dataOffset, b.oldAddress);
-
   const results: BlendShapeKeyInfo[] = [];
 
   for (let i = 0; i < keyBlocks.length; i++) {
     const kb = keyBlocks[i];
-    const kbAddr = offsetToAddr.get(kb.baseOffset) ?? 0n;
+    const kbAddr = kb.blockAddress;
     // Skip reference/basis keyblock (either matching refkey or index 0 when refkey is null)
     if ((refKeyAddr !== 0n && kbAddr === refKeyAddr) || (refKeyAddr === 0n && i === 0)) {
       continue;
@@ -282,17 +282,17 @@ export function extractMeshShapeKeys(
     const totelem = kb.int('totelem', 0);
     if (dataAddr === 0n || totelem <= 0) continue;
 
-    const dataBlock = file.blockByAddress.get(dataAddr);
+    const dataBlock = resolveBlock(file, dataAddr, key.ownerAddress);
     if (!dataBlock || dataBlock.size < Math.min(totVert, totelem) * 12) continue;
 
     const positionsBlender = new Float32Array(totVert * 3);
     const copyVerts = Math.min(totVert, totelem);
-    const base = dataBlock.dataOffset;
+    const { view: skView, offset: skBase } = file.source.sliceView(dataBlock.dataOffset, copyVerts * 12);
     for (let v = 0; v < copyVerts; v++) {
-      const o = base + v * 12;
-      positionsBlender[v * 3] = file.view.getFloat32(o, le);
-      positionsBlender[v * 3 + 1] = file.view.getFloat32(o + 4, le);
-      positionsBlender[v * 3 + 2] = file.view.getFloat32(o + 8, le);
+      const o = skBase + v * 12;
+      positionsBlender[v * 3] = skView.getFloat32(o, le);
+      positionsBlender[v * 3 + 1] = skView.getFloat32(o + 4, le);
+      positionsBlender[v * 3 + 2] = skView.getFloat32(o + 8, le);
     }
 
     results.push({

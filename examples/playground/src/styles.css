@@ -143,6 +143,35 @@ body,
   transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 
+.btn-npm {
+  text-decoration: none;
+  background: rgba(203, 56, 55, 0.14);
+  border-color: rgba(203, 56, 55, 0.42);
+  color: #fda4af;
+  font-weight: 600;
+}
+
+.btn-npm:hover {
+  background: rgba(203, 56, 55, 0.24);
+  border-color: #cb3837;
+  color: #fff;
+}
+
+.btn-npm .npm-ver {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(203, 56, 55, 0.28);
+  color: #ffe4e6;
+}
+
+#asset-select {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .btn:hover,
 .select-compact:hover {
   background: var(--surface-hover);
@@ -991,7 +1020,16 @@ input[type='color'] {
   cursor: pointer;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1220px) {
+  #header { gap: 6px; padding: 0 8px; }
+  .header-left, .header-center, .header-right { gap: 5px; }
+  #asset-select { max-width: 165px; }
+  #camera-select { max-width: 112px; }
+  .btn, .select-compact { padding: 0 7px; font-size: 11.5px; }
+  .brand-ver { display: none; }
+}
+
+@media (max-width: 1040px) {
   .header-center { display: none; }
   .status-hint { display: none; }
   #sidebar { width: 270px; }

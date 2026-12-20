@@ -221,7 +221,13 @@ export class BlendLoader extends THREE.Loader<BlendLoadResult, string> {
       autoInstanceThreshold: this.options.autoInstanceThreshold,
       proceduralShaderTarget: this.options.proceduralShaderTarget,
       maxAnisotropy: this.options.maxAnisotropy,
+      maxTextureSize: this.options.maxTextureSize,
       castShadows: this.options.castShadows,
+      lazyLoad: this.options.lazyLoad,
+      frustumStreaming: this.options.frustumStreaming,
+      lodBias: this.options.lodBias,
+      maxTriangles: this.options.maxTriangles,
+      uploadBudgetMs: this.options.uploadBudgetMs,
       extensions: this.options.extensions,
     });
 

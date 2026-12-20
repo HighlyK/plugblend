@@ -8,10 +8,12 @@ import * as THREE from 'three';
 import {
   BlendWorkerParser,
   collectTransferables,
+  decodeTiffRgba,
   decompressBlend,
   decompressBlendAsync,
   detectBlendCompression,
   parseBlend,
+  parseZstdSeekTable,
   PlugBlendCompressionError,
   PlugBlendExtensionRegistry,
   PlugBlendFormatError,
@@ -19,14 +21,20 @@ import {
 } from '../dist/core.js';
 import {
   BlendLoader,
+  buildAdaptiveMeshOrLod,
   buildThreeSceneFromParsed,
   compileProceduralShaderToTSL,
   GeometryOptimizer,
+  getGeometryTriangleCount,
+  MaterialBuilder,
+  simplifyBufferGeometry,
   applyProceduralShaderToStandardMaterial,
 } from '../dist/three.js';
 import {
   PerformanceManager,
+  resolvePerformanceSettings,
   ResourceTracker,
+  StreamingManager,
 } from '../dist/performance.js';
 import {
   PhysicsController,
@@ -516,14 +524,205 @@ test('8. Vite Plugin (plugblend/vite) & npm dist/worker.js portable URL verifica
   assert.equal(sent[0]?.event, 'plugblend:update');
   assert.equal(sent[1]?.type, 'full-reload');
 
-  // Verify dist/BlendWorkerParser-*.js uses clean relative `./worker.js` without /* @vite-ignore */ or `/assets/`
-  const workerChunk = fs
-    .readdirSync(path.join(repoRoot, 'dist'))
-    .find((f) => f.startsWith('BlendWorkerParser-') && f.endsWith('.js'));
-  assert.ok(workerChunk, 'Expected BlendWorkerParser chunk in dist/');
+  // Verify built dist/*.js contains clean relative `./worker.js` without `/assets/blend.worker`
+  const distJsFiles = fs.readdirSync(path.join(repoRoot, 'dist')).filter((f) => f.endsWith('.js'));
+  const workerChunk = distJsFiles.find((f) =>
+    fs.readFileSync(path.join(repoRoot, 'dist', f), 'utf8').includes('new URL("./worker.js", import.meta.url)'),
+  );
+  assert.ok(workerChunk, 'Expected built ESM chunk referencing relative ./worker.js URL');
   const workerChunkText = fs.readFileSync(path.join(repoRoot, 'dist', workerChunk), 'utf8');
-  assert.ok(workerChunkText.includes('new URL("./worker.js", import.meta.url)'), 'Expected portable relative ./worker.js URL');
   assert.ok(!workerChunkText.includes('"/assets/blend.worker'), 'Must not emit absolute /assets/ worker path');
   assert.ok(fs.existsSync(path.join(repoRoot, 'dist/worker.js')), 'Expected dist/worker.js');
   assert.ok(fs.existsSync(path.join(repoRoot, 'dist/client.d.ts')), 'Expected dist/client.d.ts');
+});
+
+test('9. Pure-TS TIFF decoder, MeshSimplifier / LOD, Frustum Streaming & Complex Demo .blend Verification', async () => {
+  // 9a. Pure-TS TIFF decoder (synthetic 4x2 uncompressed 8-bit RGB TIFF)
+  const w = 4;
+  const h = 2;
+  const pixelBytes = new Uint8Array(w * h * 3);
+  for (let i = 0; i < w * h; i++) {
+    pixelBytes[i * 3] = 250;
+    pixelBytes[i * 3 + 1] = 120;
+    pixelBytes[i * 3 + 2] = 30;
+  }
+  // Build minimal Little-Endian Classic TIFF: 8-byte header + 8 IFD entries (102 bytes) + BPS(6) + pixels(24)
+  const ifdOff = 8;
+  const numEntries = 8;
+  const bpsOff = ifdOff + 2 + numEntries * 12 + 4;
+  const pixOff = bpsOff + 6;
+  const tiffBuf = new Uint8Array(pixOff + pixelBytes.length);
+  const dv = new DataView(tiffBuf.buffer);
+  tiffBuf[0] = 0x49; // 'I'
+  tiffBuf[1] = 0x49; // 'I'
+  dv.setUint16(2, 42, true);
+  dv.setUint32(4, ifdOff, true);
+  dv.setUint16(ifdOff, numEntries, true);
+  const writeTag = (idx, tag, type, count, val) => {
+    const o = ifdOff + 2 + idx * 12;
+    dv.setUint16(o, tag, true);
+    dv.setUint16(o + 2, type, true);
+    dv.setUint32(o + 4, count, true);
+    dv.setUint32(o + 8, val, true);
+  };
+  writeTag(0, 256, 4, 1, w); // ImageWidth
+  writeTag(1, 257, 4, 1, h); // ImageLength
+  writeTag(2, 258, 3, 3, bpsOff); // BitsPerSample -> [8, 8, 8]
+  writeTag(3, 259, 3, 1, 1); // Compression = None
+  writeTag(4, 262, 3, 1, 2); // Photometric = RGB
+  writeTag(5, 273, 4, 1, pixOff); // StripOffsets
+  writeTag(6, 277, 3, 1, 3); // SamplesPerPixel
+  writeTag(7, 278, 4, 1, h); // RowsPerStrip
+  dv.setUint32(ifdOff + 2 + numEntries * 12, 0, true);
+  dv.setUint16(bpsOff, 8, true);
+  dv.setUint16(bpsOff + 2, 8, true);
+  dv.setUint16(bpsOff + 4, 8, true);
+  tiffBuf.set(pixelBytes, pixOff);
+
+  const decodedTiff = decodeTiffRgba(tiffBuf, 256);
+  assert.ok(decodedTiff, 'Expected synthetic TIFF to decode cleanly');
+  assert.equal(decodedTiff.width, w);
+  assert.equal(decodedTiff.height, h);
+  assert.equal(decodedTiff.data[0], 250);
+  assert.equal(decodedTiff.data[1], 120);
+  assert.equal(decodedTiff.data[2], 30);
+  assert.equal(decodedTiff.data[3], 255);
+
+  // 9b. Pure-TS MeshSimplifier & multi-level THREE.LOD
+  const tracker = new ResourceTracker();
+  const hiSphere = new THREE.SphereGeometry(2, 64, 48);
+  const srcTris = getGeometryTriangleCount(hiSphere);
+  assert.ok(srcTris >= 5000, `Expected high-res sphere (${srcTris} tris)`);
+
+  const simplified = simplifyBufferGeometry(hiSphere, { targetRatio: 0.25, tracker });
+  const dstTris = getGeometryTriangleCount(simplified);
+  assert.ok(dstTris < srcTris * 0.6 && dstTris >= 64, `Expected real decimation (${srcTris} -> ${dstTris})`);
+  const sPos = simplified.getAttribute('position');
+  for (let i = 0; i < sPos.array.length; i++) {
+    assert.ok(Number.isFinite(sPos.array[i]), 'Simplified geometry must never contain NaN');
+  }
+
+  const testMat = new THREE.MeshStandardMaterial({ color: 0x88aaff });
+  const lod = buildAdaptiveMeshOrLod(hiSphere, testMat, {
+    lodBias: 0.45,
+    lodThresholdTris: 2000,
+    tracker,
+  });
+  assert.ok(lod instanceof THREE.LOD && lod.levels.length >= 2, 'Expected multi-level THREE.LOD');
+
+  // 9c. View-dependent Frustum Streaming (hydrates only visible in-frustum mesh!)
+  const geomOpt = new GeometryOptimizer(tracker);
+  const matBuilder = new MaterialBuilder(tracker);
+  const sm = new StreamingManager({
+    geomOpt,
+    matBuilder,
+    materialsById: new Map(),
+    imagesById: new Map(),
+    tracker,
+    sceneTriangleCount: 500_000,
+  });
+
+  const makeMockMesh = (id) => ({
+    id,
+    cacheKey: `m_${id}`,
+    name: `Mesh_${id}`,
+    layout: 'modern-soa',
+    vertexCount: 3,
+    polygonCount: 1,
+    triangleCount: 1,
+    hasUVs: false,
+    hasVertexColors: false,
+    hasSkinning: false,
+    shapeKeyNames: [],
+    shapeKeyDefaults: [],
+    materialIds: [null],
+    bboxMin: [-1, -1, -1],
+    bboxMax: [1, 1, 1],
+    primitives: [
+      {
+        materialSlot: 0,
+        positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+        uvs: null,
+        colors: null,
+        joints: null,
+        weights: null,
+        morphTargets: [],
+        indices: new Uint16Array([0, 1, 2]),
+      },
+    ],
+  });
+
+  const frontAnchor = new THREE.Group();
+  frontAnchor.position.set(0, 0, -10);
+  const backAnchor = new THREE.Group();
+  backAnchor.position.set(0, 0, 40);
+
+  sm.register({
+    node: { id: 0, name: 'Front', blenderType: 'MESH', parentId: -1, localMatrixYUp: new Float32Array(16), meshId: 0, materialIds: [null], cameraId: null, lightId: null, armatureId: null, skin: null, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+    anchor: frontAnchor,
+    meshData: makeMockMesh(0),
+    localBox: new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1)),
+  });
+  sm.register({
+    node: { id: 1, name: 'BehindCamera', blenderType: 'MESH', parentId: -1, localMatrixYUp: new Float32Array(16), meshId: 1, materialIds: [null], cameraId: null, lightId: null, armatureId: null, skin: null, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+    anchor: backAnchor,
+    meshData: makeMockMesh(1),
+    localBox: new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1)),
+  });
+
+  const cam = new THREE.PerspectiveCamera(50, 1.6, 0.1, 100);
+  cam.position.set(0, 0, 0);
+  cam.lookAt(0, 0, -10);
+  cam.updateMatrixWorld(true);
+
+  const settings = resolvePerformanceSettings({ preset: 'high', frustumStreaming: true, lazyLoad: true });
+  sm.update(cam, settings);
+  assert.equal(sm.getStats().hydratedMeshes, 1, 'Only in-frustum mesh should hydrate');
+  assert.equal(sm.getStats().culledStreamMeshes, 1, 'Off-frustum mesh should remain culled/deferred');
+  assert.equal(frontAnchor.children.length, 1);
+  assert.equal(backAnchor.children.length, 0);
+
+  // Rotate camera around 180 deg -> now backAnchor enters frustum & hydrates!
+  cam.lookAt(0, 0, 40);
+  cam.updateMatrixWorld(true);
+  sm.update(cam, settings);
+  assert.equal(sm.getStats().hydratedMeshes, 2, 'Turning camera toward deferred mesh should stream it in');
+  assert.equal(backAnchor.children.length, 1);
+
+  sm.dispose();
+  hiSphere.dispose();
+  testMat.dispose();
+  tracker.disposeAll();
+
+  // 9d. Optional local official Blender demo files (present locally, gitignored on CI)
+  const clothPath = path.join(repoRoot, 'cloth_tear_space_fabric.blend');
+  if (fs.existsSync(clothPath)) {
+    const clothBuf = fs.readFileSync(clothPath);
+    assert.ok(parseZstdSeekTable(clothBuf) !== null, 'Blender Zstd files should expose seek table');
+    const parsedCloth = await parseBlend(clothBuf);
+    assert.equal(parsedCloth.header.version, '0502');
+    assert.ok(parsedCloth.stats.proceduralMaterialCount >= 3, 'Expected procedural Space Fabric shaders');
+    assert.ok(parsedCloth.animations.length >= 2, 'Expected Space Fabric animations');
+    for (const n of parsedCloth.scenes[0].nodes) {
+      for (const v of n.localMatrixYUp) assert.ok(Number.isFinite(v), `No NaN matrix on ${n.name}`);
+    }
+  }
+
+  const dioramaPath = path.join(repoRoot, 'cube_diorama.blend');
+  if (fs.existsSync(dioramaPath)) {
+    const parsedDiorama = await parseBlend(fs.readFileSync(dioramaPath));
+    assert.equal(parsedDiorama.header.version, '300');
+    assert.ok(parsedDiorama.stats.packedImageCount >= 15, 'Expected all 15 packed textures');
+    assert.ok(parsedDiorama.stats.evaluatedModifierCount >= 40, 'Expected modifiers + GeoNodes evaluated');
+  }
+
+  const splash33Path = path.join(repoRoot, 'blender-3.3-splash.blend');
+  if (fs.existsSync(splash33Path)) {
+    const parsed33 = await parseBlend(fs.readFileSync(splash33Path));
+    assert.equal(parsed33.header.version, '303');
+    assert.ok(parsed33.stats.evaluatedModifierCount >= 150, 'Expected SimpleDeform + ParticleSystem + Displace + Array evaluated');
+    assert.ok(parsed33.stats.geoNodesInstanceCount >= 40_000, 'Expected 40K+ scattered particle instances');
+    assert.equal(parsed33.warnings.length, 0, 'Expected zero warnings on blender-3.3-splash.blend');
+  }
 });

@@ -91,29 +91,14 @@ function isAoImageName(name: string, filepath: string): boolean {
   return s.includes('_ao') || s.includes('occlusion') || s.includes('ambient_occlusion');
 }
 
-const offsetLookupCache = new WeakMap<BlendFile, Map<number, bigint>>();
-
-function getOffsetToAddrMap(file: BlendFile): Map<number, bigint> {
-  let map = offsetLookupCache.get(file);
-  if (!map) {
-    map = new Map();
-    for (const blk of file.blocks) {
-      map.set(blk.dataOffset, blk.oldAddress);
-    }
-    offsetLookupCache.set(file, map);
-  }
-  return map;
-}
-
 function readSocketsList(
   file: BlendFile,
   readers: ReturnType<NonNullable<ReturnType<typeof readBlockStruct>>['listBase']>,
-  offsetMap: Map<number, bigint>,
   ownerAddress: bigint,
 ): ParsedSocket[] {
   const out: ParsedSocket[] = [];
   for (const sr of readers) {
-    const sAddr = offsetMap.get(sr.baseOffset);
+    const sAddr = sr.blockAddress;
     if (!sAddr) continue;
     const stype = sr.int('type', -1);
     const defAddr = sr.ptr('default_value');
@@ -162,7 +147,6 @@ function parseNodeTree(
   if (!nt) return null;
 
   const treeOwner = nt.ownerAddress;
-  const offsetMap = getOffsetToAddrMap(file);
   const nodeReaders = nt.listBase('nodes', 'bNode');
   const linkReaders = nt.listBase('links', 'bNodeLink');
 
@@ -170,16 +154,15 @@ function parseNodeTree(
   const nodeTypes: string[] = [];
 
   for (const nr of nodeReaders) {
-    const addr = offsetMap.get(nr.baseOffset);
+    const addr = nr.blockAddress;
     if (!addr) continue;
 
     const idname = nr.string('idname');
     nodeTypes.push(idname);
-    const inputs = readSocketsList(file, nr.listBase('inputs', 'bNodeSocket'), offsetMap, treeOwner);
+    const inputs = readSocketsList(file, nr.listBase('inputs', 'bNodeSocket'), treeOwner);
     const outputs = readSocketsList(
       file,
       nr.listBase('outputs', 'bNodeSocket'),
-      offsetMap,
       treeOwner,
     );
 
@@ -238,7 +221,6 @@ export function extractMaterials(
 ): Map<bigint, BlendMaterialData> {
   const materials = new Map<bigint, BlendMaterialData>();
   const matBlocks = file.blocksByCode.get('MA') ?? [];
-  const offsetMap = getOffsetToAddrMap(file);
 
   for (const block of matBlocks) {
     const ma = readBlockStruct(file, block);
@@ -303,7 +285,6 @@ export function extractMaterials(
           name,
           ntAddr,
           images,
-          offsetMap,
           ma.ownerAddress,
         );
       }
@@ -437,11 +418,9 @@ function evaluateShaderTree(
     if (node.idPointer === 0n) return { imageAddr: null, transform: null, missingPath: null };
     const img = images.get(node.idPointer);
     if (!img) return { imageAddr: null, transform: null, missingPath: null };
-    if (img.bytes && img.mimeType && !img.isHdr) {
+    if ((img.bytes || img.packed) && img.mimeType) {
       return { imageAddr: img.address, transform: evalTextureTransform(node), missingPath: null };
     }
-    // Packed EXR/HDR textures on material sockets cannot embed as 8-bit glTF textures,
-    // but are NOT missing external files — skip spurious warning.
     if (img.packed && img.isHdr) {
       return { imageAddr: null, transform: null, missingPath: null };
     }
@@ -647,15 +626,19 @@ function evaluateShaderTree(
             const t = clamp01(facIn.value ?? 0.5);
             const le = file.header.endianness === 'little';
             const stops: Array<{ pos: number; c: [number, number, number, number] }> = [];
+            const { view: cbView, offset: cbBase } = file.source.sliceView(
+              cb.baseOffset + dataF.offset,
+              tot * cbd.size,
+            );
             for (let i = 0; i < tot; i++) {
-              const o = cb.baseOffset + dataF.offset + i * cbd.size;
+              const o = cbBase + i * cbd.size;
               stops.push({
-                pos: file.view.getFloat32(o + (cbd.fieldMap.get('pos')?.offset ?? 16), le),
+                pos: cbView.getFloat32(o + (cbd.fieldMap.get('pos')?.offset ?? 16), le),
                 c: [
-                  file.view.getFloat32(o + (cbd.fieldMap.get('r')?.offset ?? 0), le),
-                  file.view.getFloat32(o + (cbd.fieldMap.get('g')?.offset ?? 4), le),
-                  file.view.getFloat32(o + (cbd.fieldMap.get('b')?.offset ?? 8), le),
-                  file.view.getFloat32(o + (cbd.fieldMap.get('a')?.offset ?? 12), le),
+                  cbView.getFloat32(o + (cbd.fieldMap.get('r')?.offset ?? 0), le),
+                  cbView.getFloat32(o + (cbd.fieldMap.get('g')?.offset ?? 4), le),
+                  cbView.getFloat32(o + (cbd.fieldMap.get('b')?.offset ?? 8), le),
+                  cbView.getFloat32(o + (cbd.fieldMap.get('a')?.offset ?? 12), le),
                 ],
               });
             }
@@ -917,11 +900,15 @@ function evaluateShaderTree(
         mat.roughnessFactor = clamp01(roughness.value);
       }
 
-      const alpha = evalScalarSocket(findInput(node, ['Alpha']));
+      const alphaSock = findInput(node, ['Alpha']);
+      const alpha = evalScalarSocket(alphaSock);
       mat.missingExternalTextures.push(...alpha.missingPaths);
       if (alpha.value !== null && alpha.value < 0.999) {
         mat.baseColorFactor[3] = clamp01(alpha.value);
         if (mat.alphaMode === 'OPAQUE') mat.alphaMode = 'BLEND';
+      } else if (alphaSock && linkByToSocket.has(alphaSock.address) && mat.alphaMode === 'OPAQUE') {
+        // Cycles renders linked Alpha (e.g. PNG alpha cards like `birds1.png`) even when EEVEE blend_method=OPAQUE
+        mat.alphaMode = 'BLEND';
       }
 
       const emission = evalColorSocket(findInput(node, ['Emission Color', 'Emission']));

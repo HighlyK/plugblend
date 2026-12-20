@@ -7,6 +7,7 @@
  * 4. Parser, Worker, Feature Toggle & Performance configuration types
  */
 import type { PlugBlendExtensionRegistry } from '../extensions/registry.js';
+import type { BlendByteSource } from '../parser/byte-source.js';
 
 /** Recursive JSON-serializable / structured-cloneable value extracted from Blender `IDProperty` custom properties. */
 export type BlendCustomPropertyValue =
@@ -100,6 +101,8 @@ export interface SdnaTable {
 }
 
 export interface BlendFile {
+  /** Random-access byte source (contiguous flat buffer OR paged Seekable Zstd reader for >160MB files). */
+  source: BlendByteSource;
   bytes: Uint8Array;
   view: DataView;
   header: BlendHeader;
@@ -152,6 +155,7 @@ export interface BlendPrimitive {
   weights: Float32Array | null;
   morphTargets: BlendMorphTarget[];
   indices: Uint16Array | Uint32Array;
+  customAttributes?: Record<string, { itemSize: number; array: Float32Array }>;
   min: [number, number, number];
   max: [number, number, number];
 }
@@ -190,6 +194,13 @@ export interface RawMeshData {
   shapeKeys: BlendShapeKeyInfo[];
   materialSlots: (bigint | null)[];
   keyAddress: bigint;
+  /** Optional named point-domain float attributes (e.g. `Group2`, `stress`, `tear_weight`). */
+  pointFloatAttrs?: Record<string, Float32Array>;
+  /** Optional named point-domain vec3 attributes (e.g. `rest_position`). */
+  pointVec3Attrs?: Record<string, Float32Array>;
+  /** Optional named edge-domain boolean tear mask / edge list for cloth tearing. */
+  edgeVerts?: Int32Array | null;
+  tearEdgeMask?: Uint8Array | null;
 }
 
 export interface BlendMeshData {
@@ -246,6 +257,16 @@ export interface ProceduralNodeIR {
   custom2: number;
   imageName?: string;
   imageAddress?: string;
+  imageId?: number | null;
+  attributeName?: string;
+  uvMapName?: string;
+  /** Blender NodeShaderMix data_type (0=FLOAT, 1=VECTOR, 6=RGBA) & blend_type. */
+  mixDataType?: number;
+  mixBlendType?: number;
+  mixClampResult?: boolean;
+  /** Map Range interpolation type (0=LINEAR, 1=STEPPED, 2=SMOOTHSTEP, 3=SMOOTHERSTEP) & clamp. */
+  mapRangeInterpolation?: number;
+  mapRangeClamp?: boolean;
   colorRamp?: {
     interpolation: number;
     stops: ColorRampStop[];
@@ -261,6 +282,7 @@ export interface ProceduralNodeIR {
   voronoiDistance?: number;
   waveType?: number;
   waveProfile?: number;
+  gradientType?: number;
   inputs: ProceduralNodeSocketIR[];
   outputs: ProceduralNodeSocketIR[];
 }
@@ -661,10 +683,16 @@ export interface BlendObjectData {
   typeCode: number;
   dataAddress: bigint;
   parentAddress: bigint;
+  parentInvBlender: number[];
+  hasValidParentInv: boolean;
+  partype: number;
+  parsubstr: string;
+  transflag: number;
   armatureAddress: bigint;
   instanceCollectionAddress: bigint;
   matrixWorldBlender: number[];
   matrixLocalBlender: number[];
+  composedLocalBlender: number[];
   hasValidObmat: boolean;
   materialOverrides: (bigint | null)[];
   materialBits: number[];
@@ -772,6 +800,7 @@ export interface ParsedMeshPrimitive {
     positionDeltas: Float32Array;
   }>;
   indices: Uint16Array | Uint32Array;
+  customAttributes?: Record<string, { itemSize: number; array: Float32Array }>;
 }
 
 export interface ParsedMesh {
@@ -789,6 +818,11 @@ export interface ParsedMesh {
   shapeKeyNames: string[];
   shapeKeyDefaults: number[];
   materialIds: (number | null)[];
+  /** Precomputed local-space Y-up bounding box for instant frustum culling & lazy streaming. */
+  bboxMin?: [number, number, number];
+  bboxMax?: [number, number, number];
+  /** Optional named point float attributes (e.g. `Group2` pin weights for cloth dynamics). */
+  customFloatAttributes?: Record<string, Float32Array>;
   primitives: ParsedMeshPrimitive[];
 }
 
@@ -1059,6 +1093,12 @@ export interface ParseBlendOptions {
   extensions?: PlugBlendExtensionRegistry;
   /** Optional progress listener invoked at each parsing stage. */
   onProgress?: (event: LoadProgressEvent) => void;
+  /** Optional max LRU cache budget (bytes) when streaming huge >160MB Seekable Zstd .blend files (default: 64MB). */
+  pagedCacheBytes?: number;
+  /** Skip unpacking raw bytes for huge unused images over this threshold (bytes) if unreferenced by active scene materials. */
+  skipUnusedImages?: boolean;
+  /** Optional soft triangle budget per mesh / scene during parsing for extreme multi-million-poly studio files. */
+  maxTriangles?: number;
 }
 
 export interface BlendWorkerParserOptions extends ParseBlendOptions {
@@ -1096,6 +1136,18 @@ export interface PerformanceSettings {
   autoInstance: boolean;
   /** Minimum identical instances required before auto-instancing kicks in (default: 2). */
   autoInstanceThreshold: number;
+  /** Enable progressive, time-sliced GPU hydration & lazy texture decoding (default: true). */
+  lazyLoad: boolean;
+  /** Prioritize & stream only meshes intersecting the active camera frustum first (default: true). */
+  frustumStreaming: boolean;
+  /** Geometry detail multiplier in `(0.15, 1.0]` for automatic LOD & mesh downscaling on heavy scenes. */
+  lodBias: number;
+  /** Maximum decoded texture width/height in pixels (downscales oversized 4K/8K packed images). */
+  maxTextureSize: number;
+  /** Soft scene triangle budget above which ultra-dense meshes auto-generate simplified LOD tiers. */
+  maxTriangles: number;
+  /** Max main-thread GPU upload time budget per animation frame during streaming (ms). */
+  uploadBudgetMs: number;
 }
 
 export type PerformanceConfig = Partial<PerformanceSettings>;
@@ -1114,4 +1166,10 @@ export interface PerformanceMetrics {
   paused: boolean;
   pauseReason: 'none' | 'offscreen' | 'hidden' | 'idle' | 'manual';
   memoryMB: number | null;
+  /** Number of mesh nodes currently hydrated onto GPU (when lazy/frustum streaming is active). */
+  hydratedMeshes?: number;
+  /** Total mesh nodes registered for lazy/frustum streaming. */
+  totalStreamMeshes?: number;
+  /** Meshes currently deferred outside camera frustum. */
+  culledStreamMeshes?: number;
 }

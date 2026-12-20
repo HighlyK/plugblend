@@ -3,6 +3,20 @@
 All notable changes to **PlugBlend** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **300 MB+ / 1.73 GB Seekable Zstd Virtual Streaming (`SeekableZstdByteSource`):** Parses Blender's Zstandard Seekable Format footer (`0x8F92EAB1`) and streams massive production `.blend` files (verified on Blender 5.3's 321 MB → 1.73 GB splash file) via a 64 MB LRU frame cache without exhausting browser RAM.
+- **Pure-TS TIFF & OpenEXR Texture Decoding:** Added `decodeTiffRgba` (Uncompressed / PackBits / Deflate tiled & stripped TIFFs) and `EXRLoader` material texture support with automatic `maxTextureSize` downscaling.
+- **View-Dependent Frustum Streaming & Lossless Close-Up LOD (`StreamingManager` & `MeshSimplifier`):** Streams only visible in-frustum meshes within a per-frame `uploadBudgetMs` budget, dynamically culls off-screen geometry, and builds lossless close-up `THREE.LOD` chains with live `lodBias` / `maxTextureSize` / `frustumStreaming` / `lazyLoad` controls.
+- **Pure-TS `SimpleDeform`, `Weld`, `WeightedNormal`, `ParticleSystem` Scatter & Live Cloth Dynamics + Tearing:** Evaluates Blender `SimpleDeform` (Twist/Bend/Taper/Stretch), `ParticleSystem` surface scattering, and Blender 5.2+ Geometry Nodes Cloth Dynamics + Collider tearing (`aBlendStretch`, `aBlendBorder`, `Group2`).
+- **Clickable `npm` version badge** in the Playground studio header (`examples/playground/index.html`) and flat-square `npm` badges in `README.md`.
+
+### Fixed
+- **SSA-Memoized Blender Shader Compiler (`webgl-shader.ts`):** Eliminated exponential noise duplication and deep-chain truncation; fixed Blender `DNA_node_types.h` opcodes for `Math` (`0..40`), `VectorMath` (`0..27` incl. `REFRACT`, `WRAP`, `POWER`), `Gradient` (`RADIAL = 4`), `Mix` / `MixRGB`, `MapRange`, `ObjectInfo` (`vBlendObjPos`), backfacing `Geometry.Normal`, and `MixShader(Transparent BSDF, Emission)` double-alpha multiplication.
+- **Blender 5.0–5.3 Transform & Collection Accuracy:** Fixed topological world-matrix resolution (`M_parent * M_bone? * parentinv * TRS`) when `Object.obmat` is absent in Blender 5.2+/5.3 DNA, fixed `LayerCollection` visibility filtering, hid Volume-only materials (`Emission -> Material Output.Volume`) and bare material-less Geometry Nodes carrier planes, upgraded Cycles linked `Principled BSDF.Alpha` textures to `BLEND`, and stopped stacking studio lights over native Blender scene lights.
+- **Performance & Memory Hardening:** Added global triangle budgets across `autoInstance` and `geoNodesBatches`, scaled `PerformanceManager.applyShadowQuality()` by `InstancedMesh.count` to eliminate heavy shadow-pass double-rendering, and calibrated `OrthographicCamera` framing in `OrbitController`.
+
 ## [1.0.1] - 2026-12-19
 
 ### Added

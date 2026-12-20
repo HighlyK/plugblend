@@ -2,12 +2,15 @@
  * @module three/MaterialBuilder
  * Directly builds deduplicated Three.js `MeshPhysicalMaterial` / `MeshStandardMaterial`
  * instances and GPU textures from native `ParsedMaterial` & `ParsedImage` bytes —
- * with zero `.glb` intermediary, optional `MaterialNodeTranslator` extension hooks,
- * and optional WebGL GLSL / WebGPU TSL procedural compilation.
+ * with zero `.glb` intermediary, pure-TS TIFF + EXR decoding, automatic `maxTextureSize`
+ * downscaling to protect VRAM on 4K/8K studio assets, optional `MaterialNodeTranslator`
+ * extension hooks, and full WebGL GLSL / WebGPU TSL procedural shader compilation.
  */
 import * as THREE from 'three';
+import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js';
 import type { BlendWarning, ParsedImage, ParsedMaterial, TextureTransform2D } from '../core/types.js';
 import { defaultExtensionRegistry, type PlugBlendExtensionRegistry } from '../extensions/registry.js';
+import { decodeTiffRgba } from '../parser/tiff.js';
 import type { ResourceTracker } from '../performance/disposal.js';
 import { compileProceduralShaderToTSL } from './tsl-compiler.js';
 import { applyProceduralShaderToStandardMaterial } from './webgl-shader.js';
@@ -15,34 +18,114 @@ import { applyProceduralShaderToStandardMaterial } from './webgl-shader.js';
 export interface MaterialBuildOptions {
   proceduralShaderTarget?: 'webgl' | 'tsl' | 'none';
   maxAnisotropy?: number;
+  /** Maximum decoded texture width/height in pixels (downscales oversized 4K/8K packed images). */
+  maxTextureSize?: number;
   extensions?: PlugBlendExtensionRegistry;
   warnings?: BlendWarning[];
 }
 
+function downscaleBitmapIfNeeded(
+  source: ImageBitmap | HTMLImageElement,
+  maxTextureSize: number,
+): ImageBitmap | HTMLImageElement | HTMLCanvasElement {
+  const w = 'width' in source ? source.width : 0;
+  const h = 'height' in source ? source.height : 0;
+  if (w <= maxTextureSize && h <= maxTextureSize) return source;
+  if (typeof document === 'undefined' || w <= 0 || h <= 0) return source;
+
+  const scale = maxTextureSize / Math.max(w, h);
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(source, 0, 0, tw, th);
+      if (typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+        source.close();
+      }
+      return canvas;
+    }
+  } catch {
+    // Fallback to original source
+  }
+  return source;
+}
+
 /**
- * Decodes raw packed image bytes (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`) directly into a
- * `THREE.Texture` using `createImageBitmap` (off-thread hardware decode in browsers) or
- * HTML `Image` fallback, cleanly returning null in headless Node.js environments.
+ * Decodes raw packed image bytes (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `EXR`)
+ * directly into a `THREE.Texture` with automatic `maxTextureSize` downscaling.
  */
 async function decodeImageToTexture(
   img: ParsedImage,
   isColor: boolean,
   maxAnisotropy: number,
+  maxTextureSize: number,
   tracker: ResourceTracker,
 ): Promise<THREE.Texture | null> {
-  if (!img.bytes || !img.mimeType || img.isHdr) return null;
+  if (!img.bytes || !img.mimeType) return null;
+
+  // 1. Pure-TS TIFF decoder (browsers don't natively decode .tif!)
+  if (img.mimeType === 'image/tiff') {
+    const decoded = decodeTiffRgba(img.bytes, maxTextureSize);
+    if (!decoded) return null;
+    const tex = new THREE.DataTexture(decoded.data, decoded.width, decoded.height, THREE.RGBAFormat);
+    tex.name = img.name;
+    tex.flipY = false;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = maxAnisotropy;
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    tracker.trackTexture(tex);
+    return tex;
+  }
+
+  // 2. OpenEXR material texture support (normal maps, height maps, float paint textures!)
+  if (img.mimeType === 'image/x-exr') {
+    try {
+      const loader = new EXRLoader();
+      loader.setDataType(THREE.HalfFloatType);
+      const ab = img.bytes.buffer.slice(img.bytes.byteOffset, img.bytes.byteOffset + img.bytes.byteLength) as ArrayBuffer;
+      const parsed = loader.parse(ab);
+      const tex = new THREE.DataTexture(
+        parsed.data as unknown as ArrayBufferView,
+        parsed.width,
+        parsed.height,
+        parsed.format,
+        parsed.type,
+      );
+      tex.name = img.name;
+      tex.flipY = false;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = isColor ? THREE.LinearSRGBColorSpace : THREE.NoColorSpace;
+      tex.needsUpdate = true;
+      tracker.trackTexture(tex);
+      return tex;
+    } catch {
+      return null;
+    }
+  }
+
+  if (img.isHdr) return null;
   if (typeof Blob === 'undefined') return null;
 
   const copyBytes = new Uint8Array(img.bytes.byteLength);
   copyBytes.set(img.bytes);
   const blob = new Blob([copyBytes.buffer], { type: img.mimeType });
 
-  let source: ImageBitmap | HTMLImageElement | null = null;
+  let source: ImageBitmap | HTMLImageElement | HTMLCanvasElement | null = null;
 
   if (typeof createImageBitmap === 'function') {
     try {
-      // Blender UV V=0 is bottom; our geometry builder already flips V -> (1 - v) for standard WebGL flipY=false
-      source = await createImageBitmap(blob, { imageOrientation: 'none' });
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'none' });
+      source = downscaleBitmapIfNeeded(bmp, maxTextureSize);
     } catch {
       source = null;
     }
@@ -51,12 +134,13 @@ async function decodeImageToTexture(
   if (!source && typeof Image !== 'undefined' && typeof URL !== 'undefined') {
     const objectUrl = URL.createObjectURL(blob);
     try {
-      source = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error(`Failed to decode image "${img.name}"`));
-        el.src = objectUrl;
+      const el = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error(`Failed to decode image "${img.name}"`));
+        image.src = objectUrl;
       });
+      source = downscaleBitmapIfNeeded(el, maxTextureSize);
     } catch {
       source = null;
     } finally {
@@ -96,6 +180,7 @@ function applyUvTransform(tex: THREE.Texture, tf: TextureTransform2D | null): vo
  */
 export class MaterialBuilder {
   private readonly materialCache = new Map<number, THREE.Material>();
+  private readonly materialPromiseCache = new Map<number, Promise<THREE.Material>>();
   private readonly textureCache = new Map<string, Promise<THREE.Texture | null>>();
   private readonly defaultMaterial: THREE.MeshStandardMaterial;
   private readonly tracker: ResourceTracker;
@@ -119,6 +204,12 @@ export class MaterialBuilder {
     return this.defaultMaterial;
   }
 
+  /** Synchronously returns an already-built material if cached (avoids placeholder flash during streaming). */
+  getCachedMaterial(matId: number | null): THREE.Material | null {
+    if (matId === null) return this.defaultMaterial;
+    return this.materialCache.get(matId) ?? null;
+  }
+
   private getTexture(
     imageId: number | null,
     isColor: boolean,
@@ -130,7 +221,13 @@ export class MaterialBuilder {
     if (!pending) {
       const img = imagesById.get(imageId);
       pending = img
-        ? decodeImageToTexture(img, isColor, this.options.maxAnisotropy ?? 4, this.tracker)
+        ? decodeImageToTexture(
+            img,
+            isColor,
+            this.options.maxAnisotropy ?? 4,
+            this.options.maxTextureSize ?? 2048,
+            this.tracker,
+          )
         : Promise.resolve(null);
       this.textureCache.set(key, pending);
     }
@@ -139,6 +236,7 @@ export class MaterialBuilder {
 
   /**
    * Builds (or returns cached) Three.js `Material` directly from a `ParsedMaterial`.
+   * Coalesces concurrent async requests for the same material ID so textures & shaders build once.
    */
   async getOrBuildMaterial(
     matId: number | null,
@@ -149,8 +247,71 @@ export class MaterialBuilder {
     const cached = this.materialCache.get(matId);
     if (cached) return cached;
 
+    const inflight = this.materialPromiseCache.get(matId);
+    if (inflight) return inflight;
+
+    const promise = this.buildMaterialInternal(matId, materialsById, imagesById);
+    this.materialPromiseCache.set(matId, promise);
+    try {
+      const mat = await promise;
+      return mat;
+    } finally {
+      this.materialPromiseCache.delete(matId);
+    }
+  }
+
+  private async buildMaterialInternal(
+    matId: number,
+    materialsById: Map<number, ParsedMaterial>,
+    imagesById: Map<number, ParsedImage>,
+  ): Promise<THREE.Material> {
     const pm = materialsById.get(matId);
     if (!pm) return this.defaultMaterial;
+
+    // Volume-only materials (e.g. Blender Volume Scatter / Principled Volume / Emission->Volume
+    // fog cubes with NO Surface link on Material Output) must NOT render as opaque solid cubes!
+    let isVolumeOnly = false;
+    if (pm.proceduralShader) {
+      const outId =
+        pm.proceduralShader.outputNodeId ??
+        pm.proceduralShader.nodes.find((n) => n.idname === 'ShaderNodeOutputMaterial')?.id ??
+        null;
+      if (outId) {
+        const hasSurfaceLink = pm.proceduralShader.links.some(
+          (l) => l.toNode === outId && l.toSocket === 'Surface',
+        );
+        const hasVolumeLink = pm.proceduralShader.links.some(
+          (l) => l.toNode === outId && l.toSocket === 'Volume',
+        );
+        if (hasVolumeLink && !hasSurfaceLink) {
+          isVolumeOnly = true;
+        }
+      }
+    }
+    if (!isVolumeOnly) {
+      const hasVolumeNode = pm.nodeTypes.some((t) => t.startsWith('ShaderNodeVolume'));
+      const hasSurfaceNode = pm.nodeTypes.some(
+        (t) =>
+          t.startsWith('ShaderNodeBsdf') ||
+          t === 'ShaderNodeEmission' ||
+          t === 'ShaderNodeMixShader' ||
+          t === 'ShaderNodeAddShader' ||
+          t === 'ShaderNodeHoldout',
+      );
+      if (hasVolumeNode && !hasSurfaceNode) isVolumeOnly = true;
+    }
+    if (isVolumeOnly) {
+      const volMat = new THREE.MeshBasicMaterial({
+        name: pm.name,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        visible: false,
+      });
+      this.tracker.trackMaterial(volMat);
+      this.materialCache.set(matId, volMat);
+      return volMat;
+    }
 
     const needsPhysical =
       pm.transmissionFactor > 0.001 ||
@@ -189,7 +350,6 @@ export class MaterialBuilder {
         )
       : new THREE.Color(0, 0, 0);
 
-    // Handle separate Blender metallic & roughness maps cleanly (avoid blue-channel chrome artifacts)
     let metalness = pm.metallicFactor;
     let roughness = pm.roughnessFactor;
     let roughnessMap: THREE.Texture | null = null;
@@ -199,20 +359,12 @@ export class MaterialBuilder {
       roughnessMap = roughTex;
       roughness = 1.0;
     }
-    if (metTex && !roughTex) {
-      metalnessMap = metTex;
-      metalness = 1.0;
-    } else if (metTex && roughTex && pm.metallicImageId === pm.roughnessImageId) {
-      metalnessMap = metTex;
-      metalness = 1.0;
-    } else if (metTex && roughTex) {
-      // Distinct greyscale metallic texture: attach cleanly to metalnessMap!
-      // Because Three.js supports separate roughnessMap & metalnessMap natively (unlike glTF!),
-      // zero-GLB rendering actually handles separate Blender metallic + roughness maps BETTER than glTF!
+    if (metTex) {
       metalnessMap = metTex;
       metalness = 1.0;
     }
 
+    const isBlendTransparent = pm.alphaMode === 'BLEND' || pm.baseColorFactor[3] < 0.999;
     const commonParams: THREE.MeshStandardMaterialParameters = {
       name: pm.name,
       color,
@@ -221,7 +373,8 @@ export class MaterialBuilder {
       emissive,
       emissiveIntensity: hasEmissive ? pm.emissiveStrength : 0,
       side: pm.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
-      transparent: pm.alphaMode === 'BLEND' || pm.baseColorFactor[3] < 0.999,
+      transparent: isBlendTransparent,
+      depthWrite: !isBlendTransparent,
       opacity: pm.baseColorFactor[3],
       alphaTest: pm.alphaMode === 'MASK' ? pm.alphaCutoff : 0,
     };
@@ -261,7 +414,6 @@ export class MaterialBuilder {
       isProcedural: Boolean(pm.proceduralShader?.isProcedural),
     };
 
-    // Check MaterialNodeTranslator plugins that supply a custom renderer THREE.Material directly
     const registry = this.options.extensions ?? defaultExtensionRegistry;
     const translators = registry.getMaterialNodeTranslators();
     if (translators.length > 0) {
@@ -283,7 +435,7 @@ export class MaterialBuilder {
       }
     }
 
-    // Compile procedural Blender shader graphs directly (WebGL GLSL or WebGPU TSL)
+    // Compile procedural Blender shader graphs directly (binding any ShaderNodeTexImage textures!)
     const shaderTarget = this.options.proceduralShaderTarget ?? 'webgl';
     if (pm.proceduralShader?.isProcedural && shaderTarget !== 'none') {
       if (shaderTarget === 'tsl' && mat instanceof THREE.MeshStandardMaterial) {
@@ -292,8 +444,24 @@ export class MaterialBuilder {
         mat = nodeMat;
         this.proceduralCount++;
       } else if (mat instanceof THREE.MeshStandardMaterial) {
-        applyProceduralShaderToStandardMaterial(pm.proceduralShader, mat);
-        this.proceduralCount++;
+        // Decode any images referenced directly inside the procedural graph (e.g. Space Fabric starfield!)
+        const procTextures = new Map<number, THREE.Texture>();
+        const imgIds = new Set<number>();
+        for (const n of pm.proceduralShader.nodes) {
+          if (n.idname === 'ShaderNodeTexImage' && typeof n.imageId === 'number') {
+            imgIds.add(n.imageId);
+          }
+        }
+        if (imgIds.size > 0) {
+          await Promise.all(
+            Array.from(imgIds).map(async (iid) => {
+              const t = await this.getTexture(iid, true, imagesById);
+              if (t) procTextures.set(iid, t);
+            }),
+          );
+        }
+        const key = applyProceduralShaderToStandardMaterial(pm.proceduralShader, mat, procTextures);
+        if (key) this.proceduralCount++;
       }
     }
 

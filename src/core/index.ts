@@ -14,6 +14,14 @@ export { parseBlend, parseBlendFile } from './parseBlend.js';
 export type * from './types.js';
 
 export {
+  FlatBlendByteSource,
+  SeekableZstdByteSource,
+  decompressSeekableZstdFlat,
+  parseZstdSeekTable,
+  type BlendByteSource,
+  type ZstdSeekFrame,
+} from '../parser/byte-source.js';
+export {
   decompressBlend,
   decompressBlendAsync,
   detectBlendCompression,
@@ -21,6 +29,7 @@ export {
   type DecompressResult,
 } from '../parser/decompress.js';
 export { parseBlendHeader } from '../parser/header.js';
+export { decodeTiffRgba, type DecodedRgbaImage } from '../parser/tiff.js';
 export { collectTransferables, detachCompact } from '../parser/transferable.js';
 
 export * from '../extensions/index.js';

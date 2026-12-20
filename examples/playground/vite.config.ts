@@ -1,14 +1,88 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { plugblend } from '../../src/vite/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 
+const LOCAL_DEMO_BLENDS = [
+  {
+    key: 'cloth',
+    file: 'cloth_tear_space_fabric.blend',
+    label: 'Space Fabric Cloth Tear (Blender 5.2 · GeoNodes)',
+  },
+  {
+    key: 'diorama',
+    file: 'cube_diorama.blend',
+    label: 'Cube Diorama (Blender 3.0 · Modifiers & Packed Tex)',
+  },
+  {
+    key: 'splash33',
+    file: 'blender-3.3-splash.blend',
+    label: 'Blender 3.3 Splash (81MB · 47 SimpleDeform & 47K Particles)',
+  },
+  {
+    key: 'splash53',
+    file: 'blender-5.3-splash.blend',
+    label: 'Blender 5.3 Splash (321MB -> 1.73GB · Seekable Zstd)',
+  },
+];
+
+/**
+ * Dev-only middleware serving gitignored local demo `.blend` files on demand
+ * without ever copying hundreds of MB into production `dist/` bundles.
+ */
+function localDemoBlendsPlugin(): Plugin {
+  return {
+    name: 'plugblend-local-demo-blends',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const url = req.url ?? '';
+        if (url === '/__local_blends__') {
+          const available = LOCAL_DEMO_BLENDS.filter((item) =>
+            fs.existsSync(path.join(repoRoot, item.file)),
+          ).map((item) => ({
+            ...item,
+            url: `/__local_blends__/${encodeURIComponent(item.file)}`,
+            sizeBytes: fs.statSync(path.join(repoRoot, item.file)).size,
+          }));
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify(available));
+          return;
+        }
+        if (url.startsWith('/__local_blends__/')) {
+          const requested = decodeURIComponent(url.slice('/__local_blends__/'.length).split('?')[0]);
+          const match = LOCAL_DEMO_BLENDS.find((item) => item.file === requested);
+          if (!match) {
+            res.statusCode = 404;
+            res.end('Not found');
+            return;
+          }
+          const absPath = path.join(repoRoot, match.file);
+          if (!fs.existsSync(absPath)) {
+            res.statusCode = 404;
+            res.end('Not found');
+            return;
+          }
+          const stat = fs.statSync(absPath);
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Length', String(stat.size));
+          res.setHeader('Cache-Control', 'no-store');
+          fs.createReadStream(absPath).pipe(res);
+          return;
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig({
   base: './',
-  plugins: [plugblend()],
+  plugins: [plugblend(), localDemoBlendsPlugin()],
   resolve: {
     alias: [
       { find: 'plugblend/core', replacement: path.resolve(repoRoot, 'src/core/index.ts') },

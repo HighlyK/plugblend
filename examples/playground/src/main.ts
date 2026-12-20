@@ -77,9 +77,14 @@ const presetButtons = document.getElementById('preset-buttons') as HTMLDivElemen
 const perfPresetLabel = document.getElementById('perf-preset-label') as HTMLSpanElement;
 const ctrlDpr = document.getElementById('ctrl-dpr') as HTMLInputElement;
 const valDpr = document.getElementById('val-dpr') as HTMLElement;
+const ctrlLod = document.getElementById('ctrl-lod') as HTMLInputElement;
+const valLod = document.getElementById('val-lod') as HTMLElement;
+const ctrlMaxTex = document.getElementById('ctrl-maxtex') as HTMLSelectElement;
 const ctrlShadow = document.getElementById('ctrl-shadow') as HTMLSelectElement;
 const ctrlFps = document.getElementById('ctrl-fps') as HTMLSelectElement;
 const ctrlRenderMode = document.getElementById('ctrl-rendermode') as HTMLSelectElement;
+const ctrlFrustum = document.getElementById('ctrl-frustum') as HTMLInputElement;
+const ctrlLazy = document.getElementById('ctrl-lazy') as HTMLInputElement;
 const ctrlAutoDpr = document.getElementById('ctrl-autodpr') as HTMLInputElement;
 const ctrlOffscreen = document.getElementById('ctrl-offscreen') as HTMLInputElement;
 const ctrlWorker = document.getElementById('ctrl-worker') as HTMLInputElement;
@@ -219,9 +224,14 @@ function syncPerformanceUI(): void {
   });
   ctrlDpr.value = String(Math.min(3, p.maxPixelRatio));
   valDpr.textContent = `${p.maxPixelRatio.toFixed(2)}x`;
+  ctrlLod.value = String(p.lodBias);
+  valLod.textContent = `${Math.round(p.lodBias * 100)}%`;
+  ctrlMaxTex.value = String(p.maxTextureSize);
   ctrlShadow.value = p.shadowQuality;
   ctrlFps.value = String(p.targetFPS);
   ctrlRenderMode.value = p.renderMode;
+  ctrlFrustum.checked = p.frustumStreaming;
+  ctrlLazy.checked = p.lazyLoad;
   ctrlAutoDpr.checked = p.autoScaleDPR;
   ctrlOffscreen.checked = p.pauseWhenOffscreen;
   ctrlWorker.checked = p.useWorker;
@@ -238,7 +248,12 @@ function updateCodeSnippet(): void {
     ``,
     `const scene = new PlugBlendScene('#viewer', {`,
     `  features: { shadows: ${f.shadows}, debugHUD: ${f.debugHUD}, postProcessing: ${f.postProcessing} },`,
-    `  performance: { preset: '${p.preset}', maxPixelRatio: ${p.maxPixelRatio}, useWorker: ${p.useWorker} },`,
+    `  performance: {`,
+    `    preset: '${p.preset}',`,
+    `    frustumStreaming: ${p.frustumStreaming},`,
+    `    lodBias: ${p.lodBias},`,
+    `    maxTextureSize: ${p.maxTextureSize},`,
+    `  },`,
     `});`,
     `await scene.load(modelUrl);`,
   ].join('\n');
@@ -697,10 +712,38 @@ function updateDebugHandle(): void {
 // ---------------------------------------------------------------------------
 // 4. Wire Interactive Controls & Drag-and-Drop Testbench
 // ---------------------------------------------------------------------------
-async function loadNamedAsset(key: 'scene' | 'beach'): Promise<void> {
+const localDemoUrls = new Map<string, { url: string; file: string; label: string }>();
+
+async function discoverLocalDemoBlends(): Promise<void> {
+  if (!import.meta.env.DEV) return;
+  try {
+    const res = await fetch('/__local_blends__');
+    if (!res.ok) return;
+    const list = (await res.json()) as Array<{ key: string; file: string; label: string; url: string }>;
+    for (const item of list) {
+      localDemoUrls.set(item.key, item);
+      if (!assetSelect.querySelector(`option[value="${item.key}"]`)) {
+        const opt = document.createElement('option');
+        opt.value = item.key;
+        opt.textContent = item.label;
+        assetSelect.appendChild(opt);
+      }
+    }
+  } catch {
+    // Static build or offline: ignore gracefully
+  }
+}
+
+async function loadNamedAsset(key: string): Promise<void> {
   if (key === 'beach' && beachBlendUrl) {
     activeFileName = 'fixtures/test.blend';
     await pbScene.load(beachBlendUrl);
+    return;
+  }
+  const localDemo = localDemoUrls.get(key);
+  if (localDemo) {
+    activeFileName = localDemo.file;
+    await pbScene.load(localDemo.url);
     return;
   }
   activeFileName = 'scene.blend';
@@ -709,7 +752,7 @@ async function loadNamedAsset(key: 'scene' | 'beach'): Promise<void> {
 
 assetSelect.addEventListener('change', () => {
   if (assetSelect.value === 'custom') return;
-  void loadNamedAsset(assetSelect.value === 'beach' ? 'beach' : 'scene');
+  void loadNamedAsset(assetSelect.value);
 });
 
 sceneSelect.addEventListener('change', () => {
@@ -768,6 +811,25 @@ ctrlDpr.addEventListener('input', () => {
   const v = Number.parseFloat(ctrlDpr.value);
   valDpr.textContent = `${v.toFixed(2)}x`;
   pbScene.setPerformance({ maxPixelRatio: v });
+});
+
+ctrlLod.addEventListener('input', () => {
+  const v = Number.parseFloat(ctrlLod.value);
+  valLod.textContent = `${Math.round(v * 100)}%`;
+  pbScene.setPerformance({ lodBias: v });
+});
+
+ctrlMaxTex.addEventListener('change', () => {
+  pbScene.setPerformance({ maxTextureSize: Number.parseInt(ctrlMaxTex.value, 10) });
+  showToast(`Max texture size: ${ctrlMaxTex.value}px (applied on next load)`);
+});
+
+ctrlFrustum.addEventListener('change', () => {
+  pbScene.setPerformance({ frustumStreaming: ctrlFrustum.checked });
+});
+
+ctrlLazy.addEventListener('change', () => {
+  pbScene.setPerformance({ lazyLoad: ctrlLazy.checked });
 });
 
 ctrlShadow.addEventListener('change', () => {
@@ -923,5 +985,13 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Boot directly with the included Blender 5.0 Bugatti Tourbillon showcase asset
-void loadNamedAsset('scene');
+// Discover optional local demo .blend files (dev only), then boot showcase asset
+void discoverLocalDemoBlends().then(() => {
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get('asset');
+  if (requested && (requested === 'scene' || requested === 'beach' || localDemoUrls.has(requested))) {
+    assetSelect.value = requested;
+    return loadNamedAsset(requested);
+  }
+  return loadNamedAsset('scene');
+});

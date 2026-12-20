@@ -1,4 +1,4 @@
-import { readBlockStruct, readPointer, readPointerStruct, type StructReader } from './sdna.js';
+import { readBlockStruct, readPointer, readPointerStruct, resolveBlock, type StructReader } from './sdna.js';
 import type {
   BlendFile,
   BlendObjectData,
@@ -91,16 +91,16 @@ function readPointCacheTrack(
     // PTCacheMem.data[8]: slot 1 = BPHYS_DATA_LOCATION (float[3] per point in Blender Z-up)
     const locPtr = readPointer(file, pm.baseOffset + dataField.offset + BPHYS_DATA_LOCATION * ptrSize);
     if (locPtr === 0n) continue;
-    const locBlock = file.blockByAddress.get(locPtr);
+    const locBlock = resolveBlock(file, locPtr, pc.ownerAddress);
     if (!locBlock || locBlock.size < totpoint * 12) continue;
 
     const ptsGltf = new Float32Array(totpoint * 3);
-    const base = locBlock.dataOffset;
+    const { view, offset: base } = file.source.sliceView(locBlock.dataOffset, totpoint * 12);
     for (let i = 0; i < totpoint; i++) {
       const o = base + i * 12;
-      const bx = file.view.getFloat32(o, le);
-      const by = file.view.getFloat32(o + 4, le);
-      const bz = file.view.getFloat32(o + 8, le);
+      const bx = view.getFloat32(o, le);
+      const by = view.getFloat32(o + 4, le);
+      const bz = view.getFloat32(o + 8, le);
       // Blender Z-up -> glTF Y-up
       ptsGltf[i * 3] = bx;
       ptsGltf[i * 3 + 1] = bz;

@@ -7,9 +7,15 @@ import type {
   BlendObjectData,
 } from '../core/types.js';
 
+const LAYER_COLLECTION_EXCLUDE = 1; // 1 << 0 (unchecked in ViewLayer — excluded from render & viewport)
+const COLLECTION_HIDE_RENDER = 8; // 1 << 3 (camera icon disabled — excluded from render)
+
 /**
- * Extracts ViewLayer -> LayerCollection exclusion flags (`LAYER_COLLECTION_EXCLUDE = 1`)
- * for a Scene so excluded collections can be properly filtered out.
+ * Extracts ViewLayer -> LayerCollection exclusion flags (`LAYER_COLLECTION_EXCLUDE = 0x1`)
+ * for a Scene. Note: `LAYER_COLLECTION_HIDE` (0x10, the viewport eyeball icon) intentionally
+ * does NOT exclude renderable collections (e.g. `Demo Assets` in Blender's Cube Diorama demo),
+ * matching Blender's F12 Render visibility rules while still excluding `COLLECTION_HIDE_RENDER`
+ * (0x8) rig widgets, deform cages, and reference images.
  */
 export function extractExcludedCollections(
   _file: BlendFile,
@@ -20,26 +26,28 @@ export function extractExcludedCollections(
   const primaryVl = viewLayers[0];
   if (!primaryVl) return excluded;
 
-  const walkLC = (lc: StructReader) => {
+  const walkLC = (lc: StructReader, parentExcluded: boolean) => {
     const colAddr = lc.ptr('collection');
     const flag = lc.int('flag', 0);
-    if (colAddr !== 0n && (flag & 1) !== 0) {
+    const isExcludedHere = parentExcluded || (flag & LAYER_COLLECTION_EXCLUDE) !== 0;
+    if (colAddr !== 0n && isExcludedHere) {
       excluded.add(colAddr);
     }
     for (const child of lc.listBase('layer_collections', 'LayerCollection')) {
-      walkLC(child);
+      walkLC(child, isExcludedHere);
     }
   };
 
   for (const lc of primaryVl.listBase('layer_collections', 'LayerCollection')) {
-    walkLC(lc);
+    walkLC(lc, false);
   }
   return excluded;
 }
 
 /**
- * Recursively parses a `Collection` hierarchy, capturing `instance_offset` / `dupli_ofs`
- * and honoring `ViewLayer` exclusions.
+ * Recursively parses a `Collection` hierarchy, capturing `instance_offset` / `dupli_ofs`,
+ * honoring `ViewLayer` exclusions/hides AND `Collection.flag` (`COLLECTION_HIDE_VIEWPORT = 1`,
+ * `COLLECTION_HIDE_RENDER = 8`), propagating hidden state to child collections!
  */
 export function readCollectionTree(
   file: BlendFile,
@@ -48,6 +56,7 @@ export function readCollectionTree(
   excludedCollections: Set<bigint>,
   objectSet: Set<bigint>,
   visited = new Set<bigint>(),
+  parentSuppressed = false,
 ): BlendCollectionInfo | null {
   if (colAddr === 0n || visited.has(colAddr)) return null;
   visited.add(colAddr);
@@ -57,8 +66,10 @@ export function readCollectionTree(
 
   const colName = col.idName(true) || 'Collection';
   const flag = col.int('flag', 0);
-  const hidden = (flag & 1) !== 0 && (flag & 8) !== 0;
+  const hiddenRender = (flag & COLLECTION_HIDE_RENDER) !== 0;
+  const hidden = hiddenRender;
   const excludedInViewLayer = excludedCollections.has(colAddr);
+  const suppressed = parentSuppressed || excludedInViewLayer || hidden;
 
   const ofsArr = col.has('instance_offset')
     ? col.floatArray('instance_offset')
@@ -74,7 +85,7 @@ export function readCollectionTree(
     const obAddr = go.ptr('ob');
     if (obAddr !== 0n && objects.has(obAddr)) {
       objAddrs.push(obAddr);
-      if (!excludedInViewLayer) {
+      if (!suppressed) {
         objectSet.add(obAddr);
       }
       const obj = objects.get(obAddr)!;
@@ -91,6 +102,7 @@ export function readCollectionTree(
       excludedCollections,
       objectSet,
       visited,
+      suppressed,
     );
     if (parsed) children.push(parsed);
   }
@@ -108,8 +120,8 @@ export function readCollectionTree(
 
 /**
  * Resolves `Object.instance_collection` / `Object.dup_group` Collection Instances
- * recursively, applying each Collection's `instance_offset` / `dupli_ofs` and computing
- * final world matrices for all instanced member mesh/curve objects.
+ * recursively, applying each Collection's `instance_offset` / `dupli_ofs`, skipping
+ * hidden collection members, and computing final world matrices for all instanced objects.
  */
 export function extractCollectionInstances(
   file: BlendFile,
@@ -119,6 +131,8 @@ export function extractCollectionInstances(
 
   for (const obj of objects.values()) {
     if (obj.instanceCollectionAddress === 0n) continue;
+    // In Blender, `OB_DUPLICOLLECTION` = 1 << 8 (0x100) enables collection instancing on Empties
+    if (obj.type !== 'EMPTY' && (obj.transflag & 0x100) === 0) continue;
 
     const rootCol = readPointerStruct(file, obj.instanceCollectionAddress, 'Collection');
     if (!rootCol) continue;
@@ -137,6 +151,9 @@ export function extractCollectionInstances(
       const col = readPointerStruct(file, colAddr, 'Collection');
       if (!col) return;
 
+      const flag = col.int('flag', 0);
+      if ((flag & COLLECTION_HIDE_RENDER) !== 0) return;
+
       const ofsArr = col.has('instance_offset')
         ? col.floatArray('instance_offset')
         : col.floatArray('dupli_ofs');
@@ -149,7 +166,7 @@ export function extractCollectionInstances(
       for (const go of col.listBase('gobject', 'CollectionObject')) {
         const memAddr = go.ptr('ob');
         const memObj = memAddr !== 0n ? objects.get(memAddr) : undefined;
-        if (!memObj) continue;
+        if (!memObj || memObj.hidden) continue;
 
         const memberWorldB = mat4Multiply(baseMat, memObj.matrixWorldBlender);
         if (memObj.type === 'MESH' || memObj.type === 'CURVE' || memObj.type === 'FONT') {

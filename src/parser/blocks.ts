@@ -1,4 +1,5 @@
 import type { BlendBlock, BlendHeader } from '../core/types.js';
+import type { BlendByteSource } from './byte-source.js';
 
 export interface ParsedBlocks {
   blocks: BlendBlock[];
@@ -20,11 +21,15 @@ function readBlockCode(bytes: Uint8Array, offset: number): string {
 /**
  * Scans all file blocks (`BHead4`, `SmallBHead8`, or Blender 5.0+ `LargeBHead8`)
  * starting right after the header until `ENDB`.
+ *
+ * Works seamlessly on both contiguous `FlatBlendByteSource` AND multi-gigabyte
+ * `SeekableZstdByteSource` (seeking directly past huge `DATA` payloads without
+ * decompressing skipped frames!).
  */
 export function parseBlocks(
-  bytes: Uint8Array,
-  view: DataView,
+  source: BlendByteSource,
   header: BlendHeader,
+  onProgress?: (ratio: number) => void,
 ): ParsedBlocks {
   const le = header.endianness === 'little';
   const blocks: BlendBlock[] = [];
@@ -36,10 +41,13 @@ export function parseBlocks(
 
   const bheadSize = header.isLargeBHead ? 32 : header.pointerSize === 8 ? 24 : 20;
   let offset = header.headerSize;
-  const totalLen = bytes.byteLength;
+  const totalLen = source.byteLength;
+  let lastProgressOffset = 0;
+  const progressStep = Math.max(4 * 1024 * 1024, Math.floor(totalLen / 20));
 
   while (offset + bheadSize <= totalLen) {
-    const code = readBlockCode(bytes, offset);
+    const { bytes, view, offset: o } = source.sliceView(offset, bheadSize);
+    const code = readBlockCode(bytes, o);
     let size: number;
     let oldAddress: bigint;
     let sdnaIndex: number;
@@ -48,24 +56,24 @@ export function parseBlocks(
 
     if (header.isLargeBHead) {
       // LargeBHead8 (32 bytes): code(4), SDNAnr(4), old(8), len(8), nr(8)
-      sdnaIndex = view.getInt32(offset + 4, le);
-      oldAddress = view.getBigUint64(offset + 8, le);
-      size = Number(view.getBigInt64(offset + 16, le));
-      count = Number(view.getBigInt64(offset + 24, le));
+      sdnaIndex = view.getInt32(o + 4, le);
+      oldAddress = view.getBigUint64(o + 8, le);
+      size = Number(view.getBigInt64(o + 16, le));
+      count = Number(view.getBigInt64(o + 24, le));
       dataOffset = offset + 32;
     } else if (header.pointerSize === 8) {
       // SmallBHead8 (24 bytes): code(4), len(4), old(8), SDNAnr(4), nr(4)
-      size = view.getInt32(offset + 4, le);
-      oldAddress = view.getBigUint64(offset + 8, le);
-      sdnaIndex = view.getInt32(offset + 16, le);
-      count = view.getInt32(offset + 20, le);
+      size = view.getInt32(o + 4, le);
+      oldAddress = view.getBigUint64(o + 8, le);
+      sdnaIndex = view.getInt32(o + 16, le);
+      count = view.getInt32(o + 20, le);
       dataOffset = offset + 24;
     } else {
       // BHead4 (20 bytes): code(4), len(4), old(4), SDNAnr(4), nr(4)
-      size = view.getInt32(offset + 4, le);
-      oldAddress = BigInt(view.getUint32(offset + 8, le));
-      sdnaIndex = view.getInt32(offset + 12, le);
-      count = view.getInt32(offset + 16, le);
+      size = view.getInt32(o + 4, le);
+      oldAddress = BigInt(view.getUint32(o + 8, le));
+      sdnaIndex = view.getInt32(o + 12, le);
+      count = view.getInt32(o + 16, le);
       dataOffset = offset + 20;
     }
 
@@ -102,7 +110,6 @@ export function parseBlocks(
       if (code === 'DATA' && currentLocalMap) {
         currentLocalMap.set(oldAddress, block);
       }
-      // Never let a reused DATA block overwrite a top-level ID block in the global map
       const existing = blockByAddress.get(oldAddress);
       if (!existing || code !== 'DATA') {
         blockByAddress.set(oldAddress, block);
@@ -117,10 +124,15 @@ export function parseBlocks(
     list.push(block);
 
     offset = dataOffset + size;
+    if (onProgress && offset - lastProgressOffset >= progressStep) {
+      lastProgressOffset = offset;
+      onProgress(Math.min(1, offset / totalLen));
+    }
     if (code === 'ENDB') {
       break;
     }
   }
 
+  onProgress?.(1);
   return { blocks, blockByAddress, localBlocksByOwner, blocksByCode };
 }

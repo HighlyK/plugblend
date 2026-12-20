@@ -38,6 +38,12 @@ export const PERFORMANCE_PRESETS: Record<
     renderMode: 'continuous',
     autoInstance: true,
     autoInstanceThreshold: 2,
+    lazyLoad: true,
+    frustumStreaming: true,
+    lodBias: 0.55,
+    maxTextureSize: 512,
+    maxTriangles: 500_000,
+    uploadBudgetMs: 4,
   },
   medium: {
     maxPixelRatio: 1.5,
@@ -51,6 +57,12 @@ export const PERFORMANCE_PRESETS: Record<
     renderMode: 'continuous',
     autoInstance: true,
     autoInstanceThreshold: 2,
+    lazyLoad: true,
+    frustumStreaming: true,
+    lodBias: 0.85,
+    maxTextureSize: 1024,
+    maxTriangles: 1_400_000,
+    uploadBudgetMs: 6,
   },
   high: {
     maxPixelRatio: 2,
@@ -64,6 +76,12 @@ export const PERFORMANCE_PRESETS: Record<
     renderMode: 'continuous',
     autoInstance: true,
     autoInstanceThreshold: 2,
+    lazyLoad: true,
+    frustumStreaming: true,
+    lodBias: 1.0,
+    maxTextureSize: 2048,
+    maxTriangles: 2_500_000,
+    uploadBudgetMs: 8,
   },
   ultra: {
     maxPixelRatio: 3,
@@ -77,6 +95,12 @@ export const PERFORMANCE_PRESETS: Record<
     renderMode: 'continuous',
     autoInstance: true,
     autoInstanceThreshold: 2,
+    lazyLoad: true,
+    frustumStreaming: true,
+    lodBias: 1.0,
+    maxTextureSize: 4096,
+    maxTriangles: 6_000_000,
+    uploadBudgetMs: 12,
   },
 };
 
@@ -106,6 +130,12 @@ export function resolvePerformanceSettings(
     renderMode: cfg.renderMode ?? base.renderMode,
     autoInstance: cfg.autoInstance ?? base.autoInstance,
     autoInstanceThreshold: cfg.autoInstanceThreshold ?? base.autoInstanceThreshold,
+    lazyLoad: cfg.lazyLoad ?? base.lazyLoad,
+    frustumStreaming: cfg.frustumStreaming ?? base.frustumStreaming,
+    lodBias: Math.max(0.15, Math.min(1.0, cfg.lodBias ?? base.lodBias)),
+    maxTextureSize: Math.max(128, Math.min(8192, cfg.maxTextureSize ?? base.maxTextureSize)),
+    maxTriangles: Math.max(50_000, cfg.maxTriangles ?? base.maxTriangles),
+    uploadBudgetMs: Math.max(2, Math.min(32, cfg.uploadBudgetMs ?? base.uploadBudgetMs)),
   };
 }
 
@@ -134,6 +164,9 @@ export class PerformanceManager {
   private fpsWindowStart = 0;
   private currentFps = 0;
   private instancedBatches = 0;
+  private hydratedMeshes = 0;
+  private totalStreamMeshes = 0;
+  private culledStreamMeshes = 0;
   private onDprChange?: (dpr: number) => void;
   private onSettingsChange?: (settings: PerformanceSettings) => void;
 
@@ -169,6 +202,22 @@ export class PerformanceManager {
 
   setInstancedBatches(count: number): void {
     this.instancedBatches = count;
+  }
+
+  setStreamingStats(stats: {
+    hydratedMeshes: number;
+    totalStreamMeshes: number;
+    culledStreamMeshes: number;
+  } | null): void {
+    if (!stats) {
+      this.hydratedMeshes = 0;
+      this.totalStreamMeshes = 0;
+      this.culledStreamMeshes = 0;
+      return;
+    }
+    this.hydratedMeshes = stats.hydratedMeshes;
+    this.totalStreamMeshes = stats.totalStreamMeshes;
+    this.culledStreamMeshes = stats.culledStreamMeshes;
   }
 
   /** Re-profiles device hardware using a live WebGL context (refines `'auto'` preset). */
@@ -249,8 +298,15 @@ export class PerformanceManager {
             }
           }
         } else if (obj instanceof THREE.Mesh) {
-          obj.castShadow = enabled;
-          obj.receiveShadow = enabled;
+          const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+          const isTransparent = Boolean(mat && mat.transparent);
+          const isHeavyScatter = obj.userData?.blenderType === 'GEONODES_INSTANCED_MESH';
+          const idxCount = obj.geometry?.index ? obj.geometry.index.count : obj.geometry?.attributes?.position?.count ?? 0;
+          const instCount = obj instanceof THREE.InstancedMesh ? obj.count : 1;
+          const effectiveTris = (idxCount / 3) * instCount;
+          const isUltraDense = effectiveTris > 85_000;
+          obj.castShadow = enabled && !isTransparent && !isHeavyScatter && !isUltraDense;
+          obj.receiveShadow = enabled && !isTransparent;
         }
       });
     }
@@ -357,6 +413,9 @@ export class PerformanceManager {
       paused,
       pauseReason,
       memoryMB,
+      hydratedMeshes: this.hydratedMeshes,
+      totalStreamMeshes: this.totalStreamMeshes,
+      culledStreamMeshes: this.culledStreamMeshes,
     };
   }
 

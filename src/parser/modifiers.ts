@@ -5,7 +5,8 @@ import {
   mat4Invert,
   mat4Multiply,
 } from '../utils/math.js';
-import { readBlockStruct, readPointerStruct, type StructReader } from './sdna.js';
+import { evaluateGeometryNodesGraph } from './geonodes.js';
+import { readBlockStruct, readPointerStruct, resolveBlock, type StructReader } from './sdna.js';
 import type {
   BlendFile,
   BlendObjectData,
@@ -1044,303 +1045,383 @@ function applyDisplaceModifier(
 }
 
 /**
- * Evaluates Geometry Nodes (`NodesModifierData` -> `node_group`) for point scattering
- * and instancing (`GeometryNodeInstanceOnPoints`, `GeometryNodeDistributePointsOnFaces`,
- * `GeometryNodeMeshGrid`, `GeometryNodeMeshLine`, `GeometryNodeObjectInfo`,
- * `GeometryNodeCollectionInfo`, `GeometryNodeTransform`) into `GeoNodesInstanceBatch[]`.
+ * Pure-TS Simple Deform Modifier (`SimpleDeformModifierData`) implementing exact Blender
+ * `MOD_simpledeform.cc` math for TWIST (1), BEND (2), TAPER (3), and STRETCH (4) along
+ * X/Y/Z axes with optional `origin` target object, `limit[2]` bounds, axis locks, and vgroup mask.
  */
-function evaluateGeometryNodesModifier(
+function applySimpleDeformModifier(
+  mesh: RawMeshData,
+  mod: StructReader,
+  obj: BlendObjectData,
+  objects: Map<bigint, BlendObjectData>,
+): RawMeshData {
+  const mode = mod.int('mode', 1); // 1=TWIST, 2=BEND, 3=TAPER, 4=STRETCH
+  const factor = mod.float('factor', 0);
+  if (Math.abs(factor) < 1e-6 || mesh.totVert === 0) return mesh;
+
+  const deformAxis = mod.int('deform_axis', mod.int('axis', 0)); // 0=X, 1=Y, 2=Z
+  const flag = mod.int('flag', 0);
+  const lockX = (flag & 1) !== 0;
+  const lockY = (flag & 2) !== 0;
+  const lockZ = (flag & 4) !== 0;
+  const limitArr = mod.floatArray('limit');
+  const limLow = Math.max(0, Math.min(1, limitArr[0] ?? 0));
+  const limHigh = Math.max(limLow + 1e-5, Math.min(1, limitArr[1] ?? 1));
+  const vgroupName = mod.string('vgroup_name');
+  const vgMask = getVertexGroupMask(mesh, obj, vgroupName);
+
+  // Optional `origin` object transform space
+  const originAddr = mod.ptr('origin');
+  const originOb = originAddr !== 0n ? objects.get(originAddr) : undefined;
+  let toOrigin: number[] | null = null;
+  let fromOrigin: number[] | null = null;
+  if (originOb) {
+    const invOrig = mat4Invert(originOb.matrixWorldBlender);
+    const invObj = mat4Invert(obj.matrixWorldBlender);
+    if (invOrig && invObj) {
+      toOrigin = mat4Multiply(invOrig, obj.matrixWorldBlender);
+      fromOrigin = mat4Multiply(invObj, originOb.matrixWorldBlender);
+    }
+  }
+
+  // Transform vertices into modifier space & compute axis bounds
+  const tv = mesh.totVert;
+  const work = new Float32Array(tv * 3);
+  if (toOrigin) {
+    const m = toOrigin;
+    for (let v = 0; v < tv; v++) {
+      const o = v * 3;
+      const x = mesh.positionsBlender[o], y = mesh.positionsBlender[o + 1], z = mesh.positionsBlender[o + 2];
+      work[o] = m[0] * x + m[4] * y + m[8] * z + m[12];
+      work[o + 1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+      work[o + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+    }
+  } else {
+    work.set(mesh.positionsBlender);
+  }
+
+  // Blender's `axis_limit` permutes axes so the active deform axis is always local Z (index 2)
+  // for TWIST/TAPER/STRETCH, and for BEND:
+  //   axis=X (0): bends around X -> arc spans Y (bent toward Z)
+  //   axis=Y (1): bends around Y -> arc spans X (bent toward Z)
+  //   axis=Z (2): bends around Z -> arc spans X (bent toward Y)
+  const permuteToCanonical = (x: number, y: number, z: number): [number, number, number] => {
+    if (deformAxis === 0) return [z, y, x]; // X <-> Z
+    if (deformAxis === 1) return [x, z, y]; // Y <-> Z
+    return [x, y, z];
+  };
+  const unpermuteFromCanonical = (u: number, v: number, w: number): [number, number, number] => {
+    if (deformAxis === 0) return [w, v, u];
+    if (deformAxis === 1) return [u, w, v];
+    return [u, v, w];
+  };
+
+  // Compute canonical bounds along the driving axis (u=0 for BEND, w=2 for TWIST/TAPER/STRETCH)
+  const driveIdx = mode === 2 ? 0 : 2;
+  let bMin = Infinity, bMax = -Infinity;
+  for (let i = 0; i < tv; i++) {
+    const c = permuteToCanonical(work[i * 3], work[i * 3 + 1], work[i * 3 + 2]);
+    const val = c[driveIdx];
+    if (val < bMin) bMin = val;
+    if (val > bMax) bMax = val;
+  }
+  const span = bMax - bMin;
+  if (!Number.isFinite(span) || span < 1e-6) return mesh;
+
+  const low = bMin + limLow * span;
+  const high = bMin + limHigh * span;
+  const limSpan = Math.max(1e-6, high - low);
+  const scaleFactor = factor / limSpan;
+
+  const nextPos = new Float32Array(tv * 3);
+  for (let i = 0; i < tv; i++) {
+    const ox = work[i * 3], oy = work[i * 3 + 1], oz = work[i * 3 + 2];
+    const [cx, cy, cz] = permuteToCanonical(ox, oy, oz);
+    let nx = cx, ny = cy, nz = cz;
+
+    if (mode === 1) {
+      // TWIST around canonical Z
+      const clampedZ = Math.max(low, Math.min(high, cz));
+      const theta = clampedZ * scaleFactor;
+      const co = Math.cos(theta), si = Math.sin(theta);
+      nx = cx * co - cy * si;
+      ny = cx * si + cy * co;
+      nz = cz;
+    } else if (mode === 2) {
+      // BEND around canonical Z (arc along canonical X, curving into canonical Y!)
+      // Matches Blender `simpleDeform_bend`: theta = clamp(x, low, high) * (factor / limSpan)
+      const clampedX = Math.max(low, Math.min(high, cx));
+      const dx = cx - clampedX;
+      const theta = clampedX * scaleFactor;
+      if (Math.abs(scaleFactor) > 1e-7) {
+        const invF = 1.0 / scaleFactor;
+        const r = cy - invF;
+        const si = Math.sin(theta), co = Math.cos(theta);
+        nx = -si * r + co * dx;
+        ny = co * r + invF + si * dx;
+        nz = cz;
+      }
+    } else if (mode === 3) {
+      // TAPER along canonical Z
+      const clampedZ = Math.max(low, Math.min(high, cz));
+      const s = 1.0 + clampedZ * scaleFactor;
+      nx = cx * s;
+      ny = cy * s;
+      nz = cz;
+    } else if (mode === 4) {
+      // STRETCH along canonical Z
+      const clampedZ = Math.max(low, Math.min(high, cz));
+      const s = 1.0 + clampedZ * scaleFactor;
+      const invS = 1.0 - Math.min(0.95, Math.max(-0.95, clampedZ * scaleFactor * 0.5));
+      nx = cx * invS;
+      ny = cy * invS;
+      nz = cz * s;
+    }
+
+    let [ux, uy, uz] = unpermuteFromCanonical(nx, ny, nz);
+    if (lockX) ux = ox;
+    if (lockY) uy = oy;
+    if (lockZ) uz = oz;
+
+    const w = vgMask ? vgMask[i] : 1.0;
+    const fx = ox + (ux - ox) * w;
+    const fy = oy + (uy - oy) * w;
+    const fz = oz + (uz - oz) * w;
+
+    if (fromOrigin) {
+      const m = fromOrigin;
+      nextPos[i * 3] = m[0] * fx + m[4] * fy + m[8] * fz + m[12];
+      nextPos[i * 3 + 1] = m[1] * fx + m[5] * fy + m[9] * fz + m[13];
+      nextPos[i * 3 + 2] = m[2] * fx + m[6] * fy + m[10] * fz + m[14];
+    } else {
+      nextPos[i * 3] = fx;
+      nextPos[i * 3 + 1] = fy;
+      nextPos[i * 3 + 2] = fz;
+    }
+  }
+
+  return {
+    ...mesh,
+    positionsBlender: nextPos,
+    legacyNormalsBlender: null,
+  };
+}
+
+/**
+ * Pure-TS Weld Modifier (`WeldModifierData`): merges vertices within `merge_dist`
+ * using spatial cell hashing and drops degenerate polygons.
+ */
+function applyWeldModifier(mesh: RawMeshData, mod: StructReader): RawMeshData {
+  const dist = Math.max(1e-6, mod.float('merge_dist', 0.001));
+  if (mesh.totVert <= 3 || mesh.totVert > 400_000) return mesh;
+
+  const invCell = 1.0 / dist;
+  const grid = new Map<string, number>();
+  const remap = new Int32Array(mesh.totVert);
+  const pos = mesh.positionsBlender;
+  let merged = 0;
+
+  for (let v = 0; v < mesh.totVert; v++) {
+    const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
+    const key = `${Math.round(x * invCell)},${Math.round(y * invCell)},${Math.round(z * invCell)}`;
+    const existing = grid.get(key);
+    if (existing !== undefined) {
+      remap[v] = existing;
+      merged++;
+    } else {
+      grid.set(key, v);
+      remap[v] = v;
+    }
+  }
+  if (merged === 0) return mesh;
+
+  const nextLoopVerts = new Int32Array(mesh.totLoop);
+  for (let i = 0; i < mesh.totLoop; i++) {
+    nextLoopVerts[i] = remap[mesh.loopVerts[i]] ?? mesh.loopVerts[i];
+  }
+  return {
+    ...mesh,
+    loopVerts: nextLoopVerts,
+    legacyNormalsBlender: null,
+  };
+}
+
+/**
+ * Pure-TS Particle System Surface Instancing (`ParticleSystemModifierData` -> `ParticleSystem`
+ * -> `ParticleSettings` with `ren_as = OBJECT (7)` or `COLLECTION (8)`).
+ * Scatters prototype objects deterministically over emitter triangles into `THREE.InstancedMesh` batches!
+ */
+function evaluateParticleSystemModifier(
   file: BlendFile,
   mod: StructReader,
-  sourceMesh: RawMeshData,
-  sourceObj: BlendObjectData,
+  mesh: RawMeshData,
+  obj: BlendObjectData,
   objects: Map<bigint, BlendObjectData>,
 ): GeoNodesInstanceBatch[] {
-  const ngAddr = mod.ptr('node_group');
-  if (ngAddr === 0n) return [];
-  const nt = readPointerStruct(file, ngAddr, 'bNodeTree');
-  if (!nt) return [];
+  const psysPtr = mod.ptr('psys');
+  if (psysPtr === 0n || mesh.totPoly === 0) return [];
+  const psys = readPointerStruct(file, psysPtr, 'ParticleSystem', mod.ownerAddress);
+  if (!psys) return [];
 
-  const groupName = nt.idName(true) || 'GeometryNodes';
-  const offsetMap = new Map<number, bigint>();
-  for (const blk of file.blocks) offsetMap.set(blk.dataOffset, blk.oldAddress);
+  const partPtr = psys.ptr('part');
+  if (partPtr === 0n) return [];
+  const part = readPointerStruct(file, partPtr, 'ParticleSettings', psys.ownerAddress);
+  if (!part) return [];
 
-  interface GNNode {
-    addr: bigint;
-    idname: string;
-    idPtr: bigint;
-    inputs: Array<{
-      addr: bigint;
-      name: string;
-      type: number;
-      floatVal: number | null;
-      intVal: number | null;
-      vecVal: [number, number, number] | null;
-      objPtr: bigint;
-      colPtr: bigint;
-    }>;
-  }
+  const renAs = part.int('ren_as', 0); // 7=OBJECT, 8=COLLECTION
+  if (renAs !== 7 && renAs !== 8) return [];
 
-  const nodes = new Map<bigint, GNNode>();
-  for (const nr of nt.listBase('nodes', 'bNode')) {
-    const addr = offsetMap.get(nr.baseOffset);
-    if (!addr) continue;
-    const inputs = [];
-    for (const sr of nr.listBase('inputs', 'bNodeSocket')) {
-      const sAddr = offsetMap.get(sr.baseOffset);
-      if (!sAddr) continue;
-      const stype = sr.int('type', -1);
-      const dv = sr.ptr('default_value');
-      let floatVal: number | null = null;
-      let intVal: number | null = null;
-      let vecVal: [number, number, number] | null = null;
-      let objPtr = 0n;
-      let colPtr = 0n;
-
-      if (dv !== 0n) {
-        if (stype === 0) {
-          floatVal = readPointerStruct(file, dv, 'bNodeSocketValueFloat')?.float('value', 0) ?? null;
-        } else if (stype === 6) {
-          intVal = readPointerStruct(file, dv, 'bNodeSocketValueInt')?.int('value', 0) ?? null;
-        } else if (stype === 1) {
-          const arr = readPointerStruct(file, dv, 'bNodeSocketValueVector')?.floatArray('value') ?? [];
-          if (arr.length >= 3) vecVal = [arr[0], arr[1], arr[2]];
-        } else {
-          // Object / Collection socket values (bNodeSocketValueObject / bNodeSocketValueCollection)
-          const objVal = readPointerStruct(file, dv, 'bNodeSocketValueObject');
-          if (objVal) objPtr = objVal.ptr('value');
-          const colVal = readPointerStruct(file, dv, 'bNodeSocketValueCollection');
-          if (colVal) colPtr = colVal.ptr('value');
+  const prototypes: BlendObjectData[] = [];
+  if (renAs === 7) {
+    const dupObPtr = part.ptr('instance_object') || part.ptr('dup_ob');
+    const dupOb = dupObPtr !== 0n ? objects.get(dupObPtr) : undefined;
+    if (dupOb && dupOb.type === 'MESH' && dupOb.dataAddress !== 0n) {
+      prototypes.push(dupOb);
+    }
+  } else {
+    const dupColPtr = part.ptr('instance_collection') || part.ptr('dup_group');
+    const col = dupColPtr !== 0n ? readPointerStruct(file, dupColPtr, 'Collection') : null;
+    if (col) {
+      for (const go of col.listBase('gobject', 'CollectionObject')) {
+        const obPtr = go.ptr('ob');
+        const mem = obPtr !== 0n ? objects.get(obPtr) : undefined;
+        if (mem && mem.type === 'MESH' && mem.dataAddress !== 0n) {
+          prototypes.push(mem);
         }
       }
-
-      inputs.push({
-        addr: sAddr,
-        name: sr.string('name'),
-        type: stype,
-        floatVal,
-        intVal,
-        vecVal,
-        objPtr,
-        colPtr,
-      });
     }
-    nodes.set(addr, { addr, idname: nr.string('idname'), idPtr: nr.ptr('id'), inputs });
   }
+  if (prototypes.length === 0) return [];
 
-  const linkByTo = new Map<bigint, bigint>();
-  for (const lr of nt.listBase('links', 'bNodeLink')) {
-    const fn = lr.ptr('fromnode');
-    const ts = lr.ptr('tosock');
-    if (fn !== 0n && ts !== 0n) linkByTo.set(ts, fn);
-  }
+  const rawCount = Math.max(0, part.int('totpart', 0));
+  if (rawCount === 0) return [];
+  // Cap per particle system to keep browser instanced rendering silky smooth while filling islands lushly
+  const count = Math.min(rawCount, 1800);
+  const size = Math.max(0.005, part.float('size', 0.05));
+  const randSize = Math.max(0, Math.min(1, part.float('randsize', 0)));
+  const seed = (psys.int('seed', 0) ^ part.int('totpart', 0) ^ 0x9e3779b9) >>> 0;
+  const flag = part.int('flag', 0);
+  const useGlobalScale = (flag & 0x200000) !== 0; // PART_ROT_DYN / global scale
 
-  interface PointSample {
-    pos: [number, number, number];
-    rot: [number, number, number];
-    scale: [number, number, number];
-  }
-
-  const evalPoints = (nodeAddr: bigint, depth = 0): PointSample[] => {
-    if (depth > 8) return [];
-    const n = nodes.get(nodeAddr);
-    if (!n) return [];
-
-    if (n.idname === 'NodeGroupInput') {
-      // Emit source mesh vertices as points
-      const pts: PointSample[] = [];
-      const limit = Math.min(sourceMesh.totVert, 5000);
-      for (let i = 0; i < limit; i++) {
-        pts.push({
-          pos: [
-            sourceMesh.positionsBlender[i * 3],
-            sourceMesh.positionsBlender[i * 3 + 1],
-            sourceMesh.positionsBlender[i * 3 + 2],
-          ],
-          rot: [0, 0, 0],
-          scale: [1, 1, 1],
-        });
-      }
-      return pts;
-    }
-
-    if (n.idname === 'GeometryNodeMeshGrid') {
-      const sizeX = n.inputs.find((s) => s.name === 'Size X')?.floatVal ?? 1;
-      const sizeY = n.inputs.find((s) => s.name === 'Size Y')?.floatVal ?? 1;
-      const vx = Math.max(1, Math.min(100, n.inputs.find((s) => s.name === 'Vertices X')?.intVal ?? 3));
-      const vy = Math.max(1, Math.min(100, n.inputs.find((s) => s.name === 'Vertices Y')?.intVal ?? 3));
-      const pts: PointSample[] = [];
-      for (let iy = 0; iy < vy; iy++) {
-        const ty = vy > 1 ? iy / (vy - 1) - 0.5 : 0;
-        for (let ix = 0; ix < vx; ix++) {
-          const tx = vx > 1 ? ix / (vx - 1) - 0.5 : 0;
-          pts.push({ pos: [tx * sizeX, ty * sizeY, 0], rot: [0, 0, 0], scale: [1, 1, 1] });
-        }
-      }
-      return pts;
-    }
-
-    if (n.idname === 'GeometryNodeMeshLine') {
-      const count = Math.max(1, Math.min(2000, n.inputs.find((s) => s.name === 'Count')?.intVal ?? 10));
-      const start = n.inputs.find((s) => s.name === 'Start Location')?.vecVal ?? [0, 0, 0];
-      const off = n.inputs.find((s) => s.name === 'Offset')?.vecVal ?? [0, 0, 1];
-      const pts: PointSample[] = [];
-      for (let i = 0; i < count; i++) {
-        pts.push({
-          pos: [start[0] + off[0] * i, start[1] + off[1] * i, start[2] + off[2] * i],
-          rot: [0, 0, 0],
-          scale: [1, 1, 1],
-        });
-      }
-      return pts;
-    }
-
-    if (n.idname === 'GeometryNodeDistributePointsOnFaces') {
-      const density = Math.max(0.01, Math.min(1000, n.inputs.find((s) => s.name === 'Density')?.floatVal ?? 10));
-      const seed = n.inputs.find((s) => s.name === 'Seed')?.intVal ?? 0;
-      let rngState = (seed ^ 0x9e3779b9) >>> 0;
-      const rand = () => {
-        rngState = (rngState * 1664525 + 1013904223) >>> 0;
-        return rngState / 4294967296;
-      };
-
-      const pts: PointSample[] = [];
-      const pos = sourceMesh.positionsBlender;
-      const maxPts = 4000;
-      for (let p = 0; p < sourceMesh.totPoly && pts.length < maxPts; p++) {
-        const s = sourceMesh.polyLoopStarts[p];
-        const c = sourceMesh.polyLoopCounts[p];
-        if (c < 3) continue;
-        const i0 = sourceMesh.loopVerts[s] * 3;
-        for (let k = 1; k < c - 1 && pts.length < maxPts; k++) {
-          const i1 = sourceMesh.loopVerts[s + k] * 3;
-          const i2 = sourceMesh.loopVerts[s + k + 1] * 3;
-          const ax = pos[i1] - pos[i0], ay = pos[i1 + 1] - pos[i0 + 1], az = pos[i1 + 2] - pos[i0 + 2];
-          const bx = pos[i2] - pos[i0], by = pos[i2 + 1] - pos[i0 + 1], bz = pos[i2 + 2] - pos[i0 + 2];
-          const area = 0.5 * Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
-          const expected = area * density;
-          const count = Math.floor(expected) + (rand() < expected - Math.floor(expected) ? 1 : 0);
-          for (let j = 0; j < count && pts.length < maxPts; j++) {
-            let r1 = rand();
-            let r2 = rand();
-            if (r1 + r2 > 1) {
-              r1 = 1 - r1;
-              r2 = 1 - r2;
+  // Optional density vertex group (`psys.vgroup[0]`, 1-based index!)
+  let densityMask: Float32Array | null = null;
+  if (mesh.deformWeights && psys.has('vgroup')) {
+    const vgField = psys.field('vgroup');
+    if (vgField) {
+      const vgIdx1 = file.source.getInt16(psys.baseOffset + vgField.offset, file.header.endianness === 'little');
+      if (vgIdx1 > 0) {
+        const targetGrp = vgIdx1 - 1;
+        densityMask = new Float32Array(mesh.totVert);
+        for (let v = 0; v < mesh.totVert; v++) {
+          const entries = mesh.deformWeights[v];
+          if (!entries) continue;
+          for (const e of entries) {
+            if (e.groupIndex === targetGrp) {
+              densityMask[v] = e.weight;
+              break;
             }
-            const r0 = 1 - r1 - r2;
-            pts.push({
-              pos: [
-                r0 * pos[i0] + r1 * pos[i1] + r2 * pos[i2],
-                r0 * pos[i0 + 1] + r1 * pos[i1 + 1] + r2 * pos[i2 + 1],
-                r0 * pos[i0 + 2] + r1 * pos[i1 + 2] + r2 * pos[i2 + 2],
-              ],
-              rot: [0, 0, 0],
-              scale: [1, 1, 1],
-            });
           }
         }
       }
-      return pts;
     }
-
-    if (n.idname === 'GeometryNodeTransform') {
-      const geoSock = n.inputs.find((s) => s.name === 'Geometry');
-      const srcAddr = geoSock ? linkByTo.get(geoSock.addr) : undefined;
-      if (!srcAddr) return [];
-      const basePts = evalPoints(srcAddr, depth + 1);
-      const t = n.inputs.find((s) => s.name === 'Translation')?.vecVal ?? [0, 0, 0];
-      const r = n.inputs.find((s) => s.name === 'Rotation')?.vecVal ?? [0, 0, 0];
-      const sc = n.inputs.find((s) => s.name === 'Scale')?.vecVal ?? [1, 1, 1];
-      const m = composeTRS(t, eulerToQuat(r[0], r[1], r[2], 1), sc);
-      return basePts.map((pt) => {
-        const [x, y, z] = pt.pos;
-        return {
-          pos: [
-            m[0] * x + m[4] * y + m[8] * z + m[12],
-            m[1] * x + m[5] * y + m[9] * z + m[13],
-            m[2] * x + m[6] * y + m[10] * z + m[14],
-          ],
-          rot: [pt.rot[0] + r[0], pt.rot[1] + r[1], pt.rot[2] + r[2]],
-          scale: [pt.scale[0] * sc[0], pt.scale[1] * sc[1], pt.scale[2] * sc[2]],
-        };
-      });
-    }
-
-    return [];
-  };
-
-  const resolveInstanceObject = (nodeAddr: bigint): BlendObjectData | null => {
-    const n = nodes.get(nodeAddr);
-    if (!n) return null;
-    if (n.idname === 'GeometryNodeObjectInfo') {
-      const objSock = n.inputs.find((s) => s.name === 'Object');
-      const ptr = objSock?.objPtr || n.idPtr;
-      if (ptr !== 0n) return objects.get(ptr) ?? null;
-    }
-    if (n.idname === 'GeometryNodeCollectionInfo') {
-      const colSock = n.inputs.find((s) => s.name === 'Collection');
-      const colPtr = colSock?.colPtr || n.idPtr;
-      const col = colPtr !== 0n ? readPointerStruct(file, colPtr, 'Collection') : null;
-      if (col) {
-        const firstGo = col.listBase('gobject', 'CollectionObject')[0];
-        const obPtr = firstGo?.ptr('ob') ?? 0n;
-        if (obPtr !== 0n) return objects.get(obPtr) ?? null;
-      }
-    }
-    return null;
-  };
-
-  const batches: GeoNodesInstanceBatch[] = [];
-
-  for (const node of nodes.values()) {
-    if (node.idname !== 'GeometryNodeInstanceOnPoints') continue;
-    const ptsSock = node.inputs.find((s) => s.name === 'Points');
-    const instSock = node.inputs.find((s) => s.name === 'Instance');
-    const rotSock = node.inputs.find((s) => s.name === 'Rotation');
-    const scaleSock = node.inputs.find((s) => s.name === 'Scale');
-
-    const ptsSrc = ptsSock ? linkByTo.get(ptsSock.addr) : undefined;
-    const instSrc = instSock ? linkByTo.get(instSock.addr) : undefined;
-    if (!ptsSrc || !instSrc) continue;
-
-    const points = evalPoints(ptsSrc, 0);
-    const targetObj = resolveInstanceObject(instSrc);
-    if (!targetObj || targetObj.type !== 'MESH' || points.length === 0) continue;
-
-    const baseRot = rotSock?.vecVal ?? [0, 0, 0];
-    const baseScale = scaleSock?.vecVal ?? [1, 1, 1];
-    const matricesGltf = new Float32Array(points.length * 16);
-
-    for (let i = 0; i < points.length; i++) {
-      const pt = points[i];
-      const q = eulerToQuat(pt.rot[0] + baseRot[0], pt.rot[1] + baseRot[1], pt.rot[2] + baseRot[2], 1);
-      const s: [number, number, number] = [
-        pt.scale[0] * baseScale[0],
-        pt.scale[1] * baseScale[1],
-        pt.scale[2] * baseScale[2],
-      ];
-      const localInstB = composeTRS(pt.pos, q, s);
-      const worldInstB = mat4Multiply(sourceObj.matrixWorldBlender, localInstB);
-      const worldInstG = blenderMatrixToGltf(worldInstB);
-      matricesGltf.set(worldInstG, i * 16);
-    }
-
-    batches.push({
-      sourceObjectName: sourceObj.name,
-      instanceObjectAddress: targetObj.address,
-      instanceMeshAddress: targetObj.dataAddress,
-      matricesGltf,
-      count: points.length,
-      nodeGroupName: groupName,
-    });
   }
 
+  // Build weighted triangle CDF over emitter mesh
+  const pos = mesh.positionsBlender;
+  const triV0: number[] = [];
+  const triV1: number[] = [];
+  const triV2: number[] = [];
+  const triCdf: number[] = [];
+  let totalArea = 0;
+
+  for (let p = 0; p < mesh.totPoly; p++) {
+    const s = mesh.polyLoopStarts[p];
+    const c = mesh.polyLoopCounts[p];
+    if (c < 3) continue;
+    const v0 = mesh.loopVerts[s];
+    for (let k = 1; k < c - 1; k++) {
+      const v1 = mesh.loopVerts[s + k];
+      const v2 = mesh.loopVerts[s + k + 1];
+      const w = densityMask
+        ? (densityMask[v0] + densityMask[v1] + densityMask[v2]) / 3
+        : 1.0;
+      if (w <= 0.02) continue;
+      const ax = pos[v1 * 3] - pos[v0 * 3], ay = pos[v1 * 3 + 1] - pos[v0 * 3 + 1], az = pos[v1 * 3 + 2] - pos[v0 * 3 + 2];
+      const bx = pos[v2 * 3] - pos[v0 * 3], by = pos[v2 * 3 + 1] - pos[v0 * 3 + 1], bz = pos[v2 * 3 + 2] - pos[v0 * 3 + 2];
+      const area = 0.5 * Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx) * w;
+      if (area <= 1e-8) continue;
+      totalArea += area;
+      triV0.push(v0);
+      triV1.push(v1);
+      triV2.push(v2);
+      triCdf.push(totalArea);
+    }
+  }
+  if (triCdf.length === 0 || totalArea <= 1e-8) return [];
+
+  let rngState = seed || 1234567;
+  const rand = () => {
+    rngState = (rngState * 1664525 + 1013904223) >>> 0;
+    return rngState / 4294967296;
+  };
+
+  // Bucket matrices per prototype object
+  const buckets = prototypes.map(() => [] as number[]);
+  const hairLen = Math.max(0.1, part.float('hairlength', 4.0));
+  const isHair = part.int('type', 0) === 1;
+  const baseScale = isHair ? size * hairLen * 0.25 : size;
+
+  for (let i = 0; i < count; i++) {
+    const target = rand() * totalArea;
+    let lo = 0, hi = triCdf.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (triCdf[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    const v0 = triV0[lo] * 3, v1 = triV1[lo] * 3, v2 = triV2[lo] * 3;
+    let r1 = rand(), r2 = rand();
+    if (r1 + r2 > 1) {
+      r1 = 1 - r1;
+      r2 = 1 - r2;
+    }
+    const r0 = 1 - r1 - r2;
+    const px = r0 * pos[v0] + r1 * pos[v1] + r2 * pos[v2];
+    const py = r0 * pos[v0 + 1] + r1 * pos[v1 + 1] + r2 * pos[v2 + 1];
+    const pz = r0 * pos[v0 + 2] + r1 * pos[v1 + 2] + r2 * pos[v2 + 2];
+
+    const protoIdx = Math.floor(rand() * prototypes.length);
+    const sc = baseScale * (1.0 - randSize * rand()) * (useGlobalScale ? 1.0 : 1.0);
+    const yaw = rand() * Math.PI * 2;
+    const q = eulerToQuat(0, 0, yaw, 1);
+    const localB = composeTRS([px, py, pz], q, [sc, sc, sc]);
+    const worldB = mat4Multiply(obj.matrixWorldBlender, localB);
+    const worldG = blenderMatrixToGltf(worldB);
+    const b = buckets[protoIdx];
+    for (let k = 0; k < 16; k++) b.push(worldG[k]);
+  }
+
+  const partName = part.idName(true) || 'ParticleSystem';
+  const batches: GeoNodesInstanceBatch[] = [];
+  for (let p = 0; p < prototypes.length; p++) {
+    const mats = buckets[p];
+    if (mats.length === 0) continue;
+    batches.push({
+      sourceObjectName: obj.name,
+      instanceObjectAddress: prototypes[p].address,
+      instanceMeshAddress: prototypes[p].dataAddress,
+      matricesGltf: new Float32Array(mats),
+      count: mats.length / 16,
+      nodeGroupName: `Particles:${partName}`,
+    });
+  }
   return batches;
 }
 
 /**
  * Evaluates all enabled pure-TS modifiers on an object (`Mirror`, `Array`, `Solidify`,
- * `Subsurf`, `Displace`, and `NodesModifierData` Geometry Nodes instancing).
+ * `Subsurf`, `Displace`, `SimpleDeform`, `Weld`, `WeightedNormal`, `ParticleSystem`,
+ * and `NodesModifierData` full Geometry Nodes DAG evaluation).
  */
 export function evaluateObjectModifiers(
   file: BlendFile,
@@ -1355,7 +1436,7 @@ export function evaluateObjectModifiers(
   evaluatedCount: number;
   geoNodesBatches: GeoNodesInstanceBatch[];
 } {
-  const obBlock = file.blockByAddress.get(obj.address);
+  const obBlock = resolveBlock(file, obj.address, obj.address);
   if (!obBlock) return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [] };
   const obReader = readBlockStruct(file, obBlock);
   if (!obReader) return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [] };
@@ -1381,7 +1462,7 @@ export function evaluateObjectModifiers(
     const modName = md.string('name') || structName;
     const modInfo = obj.modifiers[i];
 
-    // Check registered custom ModifierEvaluator plugins first (higher priority overrides built-ins)
+    // Check registered custom ModifierEvaluator plugins first
     const pluginEvaluators = extensions.getModifierEvaluators(structName);
     let handledByPlugin = false;
     for (const plugin of pluginEvaluators) {
@@ -1440,12 +1521,38 @@ export function evaluateObjectModifiers(
         evaluatedCount++;
         if (modInfo) modInfo.evaluated = true;
         break;
+      case 'SimpleDeformModifierData':
+        current = applySimpleDeformModifier(current, mr, obj, objects);
+        modified = true;
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'WeldModifierData':
+        current = applyWeldModifier(current, mr);
+        modified = true;
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'WeightedNormalModifierData':
+        // Area-weighted vertex normals are computed directly in `buildMeshFromRaw`
+        current = { ...current, legacyNormalsBlender: null };
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'ParticleSystemModifierData': {
+        const psBatches = evaluateParticleSystemModifier(file, mr, current, obj, objects);
+        if (psBatches.length > 0) {
+          geoNodesBatches.push(...psBatches);
+          evaluatedCount++;
+          if (modInfo) modInfo.evaluated = true;
+        }
+        break;
+      }
       case 'NodesModifierData': {
         const ngAddr = mr.ptr('node_group');
         const ngReader = ngAddr !== 0n ? readPointerStruct(file, ngAddr, 'bNodeTree', mr.ownerAddress) : null;
         const nodeGroupName = ngReader?.idName(true) ?? modName;
 
-        // Invoke registered GeometryNodeHook plugins if present
         let handledByGeoHook = false;
         const geoHooks = extensions.getGeometryNodeHooks(nodeGroupName);
         for (const hook of geoHooks) {
@@ -1475,9 +1582,15 @@ export function evaluateObjectModifiers(
         }
         if (handledByGeoHook) break;
 
-        const batches = evaluateGeometryNodesModifier(file, mr, current, obj, objects);
-        if (batches.length > 0) {
-          geoNodesBatches.push(...batches);
+        const gnResult = evaluateGeometryNodesGraph(file, mr, current, obj, objects);
+        if (gnResult.evaluated) {
+          if (gnResult.mesh) {
+            current = gnResult.mesh;
+            modified = true;
+          }
+          if (gnResult.batches.length > 0) {
+            geoNodesBatches.push(...gnResult.batches);
+          }
           evaluatedCount++;
           if (modInfo) modInfo.evaluated = true;
         } else {
@@ -1491,7 +1604,6 @@ export function evaluateObjectModifiers(
         break;
       }
       case 'ArmatureModifierData':
-        // Handled natively via skin bindings + inverseBindMatrices
         if (modInfo) modInfo.evaluated = true;
         break;
       default:

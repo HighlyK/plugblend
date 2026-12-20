@@ -118,19 +118,45 @@ export function extractCompositor(
 
     const storAddr = nr.ptr('storage');
 
-    if (idname === 'CompositorNodeGlare' && storAddr !== 0n) {
-      const ng = readPointerStruct(file, storAddr, 'NodeGlare');
-      if (ng) {
-        bloom = {
-          type: GLARE_TYPES[ng.int('type', 2)] ?? 'FOG_GLOW',
-          quality: ng.int('quality', 1),
-          threshold: Math.max(0, ng.float('threshold', 1.0)),
-          mix: ng.float('mix', 0.0),
-          size: ng.int('size', 7),
-          fade: ng.float('fade', 0.9),
-          streaks: ng.int('streaks', 4),
-        };
+    if (idname === 'CompositorNodeGlare') {
+      const ng = storAddr !== 0n ? readPointerStruct(file, storAddr, 'NodeGlare') : null;
+      let threshold = ng ? ng.float('threshold', 1.0) : 1.0;
+      let mix = ng ? ng.float('mix', 0.0) : 0.0;
+      let size = ng ? ng.int('size', 7) : 7;
+      let fade = ng ? ng.float('fade', 0.9) : 0.9;
+      let streaks = ng ? ng.int('streaks', 4) : 4;
+      let type = ng ? (GLARE_TYPES[ng.int('type', 2)] ?? 'FOG_GLOW') : 'FOG_GLOW';
+      // Blender 4.4–5.x moved Glare parameters onto input sockets (Threshold, Strength, Size, etc.)
+      for (const s of nr.listBase('inputs', 'bNodeSocket')) {
+        const sn = s.string('name');
+        const dv = s.ptr('default_value');
+        if (dv === 0n) continue;
+        const stype = s.int('type', -1);
+        if (stype === 0) {
+          const v = readPointerStruct(file, dv, 'bNodeSocketValueFloat')?.float('value', NaN);
+          if (v !== undefined && Number.isFinite(v)) {
+            if (sn === 'Threshold') threshold = Math.max(0.05, v);
+            else if (sn === 'Strength') mix = Math.min(0.6, Math.max(-0.8, v - 1.0));
+            else if (sn === 'Size') size = Math.max(1, Math.round(v * 9));
+            else if (sn === 'Fade') fade = v;
+          }
+        } else if (stype === 6) {
+          const iv = readPointerStruct(file, dv, 'bNodeSocketValueInt')?.int('value', NaN);
+          if (iv !== undefined && Number.isFinite(iv)) {
+            if (sn === 'Streaks') streaks = iv;
+            else if (sn === 'Size') size = iv;
+          }
+        }
       }
+      bloom = {
+        type,
+        quality: ng ? ng.int('quality', 1) : 1,
+        threshold: Math.max(0.05, threshold),
+        mix,
+        size,
+        fade,
+        streaks,
+      };
     } else if (idname === 'CompositorNodeColorBalance' && storAddr !== 0n) {
       const cb = readPointerStruct(file, storAddr, 'NodeColorBalance');
       if (cb) {

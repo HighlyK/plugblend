@@ -1,7 +1,7 @@
 import { extractMeshDeformWeights, extractMeshShapeKeys } from './rigging.js';
 import {
   readBlockStruct,
-  readCString,
+  readCStringFromSource,
   readPointerArray,
   resolveBlock,
   StructReader,
@@ -100,7 +100,7 @@ function readBlender5Attributes(
     const ar = new StructReader(file, attrStruct, attrsBlock.dataOffset + i * attrStruct.size, owner);
     const nameAddr = ar.ptr('name');
     const nameBlock = resolveBlock(file, nameAddr, owner);
-    const name = nameBlock ? readCString(file.bytes, nameBlock.dataOffset, nameBlock.size) : '';
+    const name = nameBlock ? readCStringFromSource(file.source, nameBlock.dataOffset, nameBlock.size) : '';
     const domain = ar.int('domain', -1);
     const dataType = ar.int('data_type', -1);
     const storageType = ar.int('storage_type', 0);
@@ -377,6 +377,7 @@ function readRawLegacyMesh(
   address: bigint,
   materialSlots: (bigint | null)[],
   keyAddress: bigint,
+  needDeformWeights = true,
 ): RawMeshData | null {
   const mvertAddr = me.ptr('mvert');
   const mloopAddr = me.ptr('mloop');
@@ -399,8 +400,7 @@ function readRawLegacyMesh(
   if (!mvertSt || !mloopSt || !mpolySt) return null;
 
   const le = file.header.endianness === 'little';
-  const view = file.view;
-  const bytes = file.bytes;
+  const owner = me.ownerAddress;
 
   const coOff = mvertSt.fieldMap.get('co')?.offset ?? 0;
   const noField = mvertSt.fieldMap.get('no');
@@ -410,22 +410,28 @@ function readRawLegacyMesh(
   const positionsBlender = new Float32Array(actualVerts * 3);
   const legacyNormalsBlender = noOff >= 0 ? new Float32Array(actualVerts * 3) : null;
 
-  for (let i = 0; i < actualVerts; i++) {
-    const o = mvertBlock.dataOffset + i * mvertSt.size + coOff;
-    positionsBlender[i * 3] = view.getFloat32(o, le);
-    positionsBlender[i * 3 + 1] = view.getFloat32(o + 4, le);
-    positionsBlender[i * 3 + 2] = view.getFloat32(o + 8, le);
+  {
+    const { view: mvView, offset: mvBase } = file.source.sliceView(
+      mvertBlock.dataOffset,
+      actualVerts * mvertSt.size,
+    );
+    for (let i = 0; i < actualVerts; i++) {
+      const o = mvBase + i * mvertSt.size + coOff;
+      positionsBlender[i * 3] = mvView.getFloat32(o, le);
+      positionsBlender[i * 3 + 1] = mvView.getFloat32(o + 4, le);
+      positionsBlender[i * 3 + 2] = mvView.getFloat32(o + 8, le);
 
-    if (legacyNormalsBlender) {
-      const noO = mvertBlock.dataOffset + i * mvertSt.size + noOff;
-      const nx = view.getInt16(noO, le) / 32767;
-      const ny = view.getInt16(noO + 2, le) / 32767;
-      const nz = view.getInt16(noO + 4, le) / 32767;
-      const len = Math.hypot(nx, ny, nz);
-      if (len > 1e-6) {
-        legacyNormalsBlender[i * 3] = nx / len;
-        legacyNormalsBlender[i * 3 + 1] = ny / len;
-        legacyNormalsBlender[i * 3 + 2] = nz / len;
+      if (legacyNormalsBlender) {
+        const noO = mvBase + i * mvertSt.size + noOff;
+        const nx = mvView.getInt16(noO, le) / 32767;
+        const ny = mvView.getInt16(noO + 2, le) / 32767;
+        const nz = mvView.getInt16(noO + 4, le) / 32767;
+        const len = Math.hypot(nx, ny, nz);
+        if (len > 1e-6) {
+          legacyNormalsBlender[i * 3] = nx / len;
+          legacyNormalsBlender[i * 3 + 1] = ny / len;
+          legacyNormalsBlender[i * 3 + 2] = nz / len;
+        }
       }
     }
   }
@@ -433,8 +439,14 @@ function readRawLegacyMesh(
   const vFieldOff = mloopSt.fieldMap.get('v')?.offset ?? 0;
   const actualLoops = Math.min(totLoop, Math.floor(mloopBlock.size / mloopSt.size));
   const loopVerts = new Int32Array(actualLoops);
-  for (let i = 0; i < actualLoops; i++) {
-    loopVerts[i] = view.getInt32(mloopBlock.dataOffset + i * mloopSt.size + vFieldOff, le);
+  {
+    const { view: mlView, offset: mlBase } = file.source.sliceView(
+      mloopBlock.dataOffset,
+      actualLoops * mloopSt.size,
+    );
+    for (let i = 0; i < actualLoops; i++) {
+      loopVerts[i] = mlView.getInt32(mlBase + i * mloopSt.size + vFieldOff, le);
+    }
   }
 
   const lsOff = mpolySt.fieldMap.get('loopstart')?.offset ?? 0;
@@ -447,12 +459,18 @@ function readRawLegacyMesh(
   const polyLoopCounts = new Int32Array(actualPolys);
   const polyMatIndex = new Int16Array(actualPolys);
   const polySmooth = new Uint8Array(actualPolys);
-  for (let i = 0; i < actualPolys; i++) {
-    const o = mpolyBlock.dataOffset + i * mpolySt.size;
-    polyLoopStarts[i] = view.getInt32(o + lsOff, le);
-    polyLoopCounts[i] = view.getInt32(o + tlOff, le);
-    polyMatIndex[i] = view.getInt16(o + matOff, le);
-    polySmooth[i] = (bytes[o + flagOff] & 1) !== 0 ? 1 : 0;
+  {
+    const { bytes: mpBytes, view: mpView, offset: mpBase } = file.source.sliceView(
+      mpolyBlock.dataOffset,
+      actualPolys * mpolySt.size,
+    );
+    for (let i = 0; i < actualPolys; i++) {
+      const o = mpBase + i * mpolySt.size;
+      polyLoopStarts[i] = mpView.getInt32(o + lsOff, le);
+      polyLoopCounts[i] = mpView.getInt32(o + tlOff, le);
+      polyMatIndex[i] = mpView.getInt16(o + matOff, le);
+      polySmooth[i] = (mpBytes[o + flagOff] & 1) !== 0 ? 1 : 0;
+    }
   }
 
   const vdataLayers = readCustomDataLayers(file, me, 'vdata');
@@ -468,7 +486,7 @@ function readRawLegacyMesh(
   let uvBlock: BlendBlock | null = chosenUvLayer?.block ?? null;
   if (!uvBlock) {
     const addr = me.ptr('mloopuv');
-    if (addr !== 0n) uvBlock = file.blockByAddress.get(addr) ?? null;
+    if (addr !== 0n) uvBlock = resolveBlock(file, addr, owner) ?? null;
   }
 
   let loopUVsBlender: Float32Array | null = null;
@@ -476,10 +494,14 @@ function readRawLegacyMesh(
   if (uvBlock && mloopuvSt && uvBlock.size >= actualLoops * mloopuvSt.size) {
     const uvOff = mloopuvSt.fieldMap.get('uv')?.offset ?? 0;
     loopUVsBlender = new Float32Array(actualLoops * 2);
+    const { view: uvView, offset: uvBase } = file.source.sliceView(
+      uvBlock.dataOffset,
+      actualLoops * mloopuvSt.size,
+    );
     for (let i = 0; i < actualLoops; i++) {
-      const o = uvBlock.dataOffset + i * mloopuvSt.size + uvOff;
-      loopUVsBlender[i * 2] = view.getFloat32(o, le);
-      loopUVsBlender[i * 2 + 1] = view.getFloat32(o + 4, le);
+      const o = uvBase + i * mloopuvSt.size + uvOff;
+      loopUVsBlender[i * 2] = uvView.getFloat32(o, le);
+      loopUVsBlender[i * 2 + 1] = uvView.getFloat32(o + 4, le);
     }
   }
 
@@ -493,20 +515,19 @@ function readRawLegacyMesh(
   let colBlock: BlendBlock | null = chosenCol?.block ?? null;
   if (!colBlock) {
     const addr = me.ptr('mloopcol');
-    if (addr !== 0n) colBlock = file.blockByAddress.get(addr) ?? null;
+    if (addr !== 0n) colBlock = resolveBlock(file, addr, owner) ?? null;
   }
   if (colBlock && colBlock.size >= actualLoops * 4) {
     loopColors = new Uint8Array(actualLoops * 4);
-    loopColors.set(bytes.subarray(colBlock.dataOffset, colBlock.dataOffset + actualLoops * 4));
+    loopColors.set(file.source.readBytes(colBlock.dataOffset, actualLoops * 4));
   }
 
-  const deformLayer = vdataLayers.find((l) => l.type === CD_MDEFORMVERT && l.dataAddress !== 0n);
-  const deformWeights = extractMeshDeformWeights(
-    file,
-    me,
-    actualVerts,
-    deformLayer?.dataAddress ?? 0n,
-  );
+  const deformLayer = needDeformWeights
+    ? vdataLayers.find((l) => l.type === CD_MDEFORMVERT && l.dataAddress !== 0n)
+    : undefined;
+  const deformWeights = needDeformWeights
+    ? extractMeshDeformWeights(file, me, actualVerts, deformLayer?.dataAddress ?? 0n)
+    : null;
   const shapeKeys = extractMeshShapeKeys(file, keyAddress, actualVerts);
 
   return {
@@ -539,6 +560,7 @@ function readRawModernSoaMesh(
   address: bigint,
   materialSlots: (bigint | null)[],
   keyAddress: bigint,
+  needDeformWeights = true,
 ): RawMeshData | null {
   const totVert = me.int('verts_num', me.int('totvert', 0));
   const totLoop = me.int('corners_num', me.int('totloop', 0));
@@ -547,8 +569,6 @@ function readRawModernSoaMesh(
 
   const owner = me.ownerAddress;
   const le = file.header.endianness === 'little';
-  const view = file.view;
-  const bytes = file.bytes;
 
   // Support BOTH Blender 5.0+ `attribute_storage` AND Blender 3.6-4.5 `CustomDataLayer` (`vdata`/`ldata`/`pdata`)
   const b5Attrs = readBlender5Attributes(file, me);
@@ -566,17 +586,23 @@ function readRawModernSoaMesh(
 
   const actualVerts = Math.min(totVert, Math.floor(posBlock.size / 12));
   const positionsBlender = new Float32Array(actualVerts * 3);
-  for (let i = 0; i < actualVerts; i++) {
-    const o = posBlock.dataOffset + i * 12;
-    positionsBlender[i * 3] = view.getFloat32(o, le);
-    positionsBlender[i * 3 + 1] = view.getFloat32(o + 4, le);
-    positionsBlender[i * 3 + 2] = view.getFloat32(o + 8, le);
+  {
+    const { view: pv, offset: po } = file.source.sliceView(posBlock.dataOffset, actualVerts * 12);
+    for (let i = 0; i < actualVerts; i++) {
+      const o = po + i * 12;
+      positionsBlender[i * 3] = pv.getFloat32(o, le);
+      positionsBlender[i * 3 + 1] = pv.getFloat32(o + 4, le);
+      positionsBlender[i * 3 + 2] = pv.getFloat32(o + 8, le);
+    }
   }
 
   const actualLoops = Math.min(totLoop, Math.floor(cornerVertBlock.size / 4));
   const loopVerts = new Int32Array(actualLoops);
-  for (let i = 0; i < actualLoops; i++) {
-    loopVerts[i] = view.getInt32(cornerVertBlock.dataOffset + i * 4, le);
+  {
+    const { view: lv, offset: lo } = file.source.sliceView(cornerVertBlock.dataOffset, actualLoops * 4);
+    for (let i = 0; i < actualLoops; i++) {
+      loopVerts[i] = lv.getInt32(lo + i * 4, le);
+    }
   }
 
   const faceOffsetsAddr =
@@ -587,28 +613,36 @@ function readRawModernSoaMesh(
 
   const polyLoopStarts = new Int32Array(totPoly);
   const polyLoopCounts = new Int32Array(totPoly);
-  for (let i = 0; i < totPoly; i++) {
-    const s = view.getInt32(faceOffsetsBlock.dataOffset + i * 4, le);
-    const e = view.getInt32(faceOffsetsBlock.dataOffset + (i + 1) * 4, le);
-    polyLoopStarts[i] = s;
-    polyLoopCounts[i] = Math.max(0, e - s);
+  {
+    const { view: fv, offset: fo } = file.source.sliceView(
+      faceOffsetsBlock.dataOffset,
+      (totPoly + 1) * 4,
+    );
+    for (let i = 0; i < totPoly; i++) {
+      const s = fv.getInt32(fo + i * 4, le);
+      const e = fv.getInt32(fo + (i + 1) * 4, le);
+      polyLoopStarts[i] = s;
+      polyLoopCounts[i] = Math.max(0, e - s);
+    }
   }
 
   const polyMatIndex = new Int16Array(totPoly);
   const b5Mat = b5Attrs.find((a) => a.name === 'material_index' && a.domain === 2);
   if (b5Mat) {
     if (b5Mat.isSingle && b5Mat.block.size >= 4) {
-      polyMatIndex.fill(view.getInt32(b5Mat.block.dataOffset, le));
+      polyMatIndex.fill(file.source.getInt32(b5Mat.block.dataOffset, le));
     } else if (b5Mat.block.size >= totPoly * 4) {
+      const { view: mv, offset: mo } = file.source.sliceView(b5Mat.block.dataOffset, totPoly * 4);
       for (let i = 0; i < totPoly; i++) {
-        polyMatIndex[i] = view.getInt32(b5Mat.block.dataOffset + i * 4, le);
+        polyMatIndex[i] = mv.getInt32(mo + i * 4, le);
       }
     }
   } else {
     const matLayer = pdata.find((l) => l.name === 'material_index' && l.block !== null);
     if (matLayer?.block && matLayer.block.size >= totPoly * 4) {
+      const { view: mv, offset: mo } = file.source.sliceView(matLayer.block.dataOffset, totPoly * 4);
       for (let i = 0; i < totPoly; i++) {
-        polyMatIndex[i] = view.getInt32(matLayer.block.dataOffset + i * 4, le);
+        polyMatIndex[i] = mv.getInt32(mo + i * 4, le);
       }
     }
   }
@@ -618,17 +652,19 @@ function readRawModernSoaMesh(
   const b5Sharp = b5Attrs.find((a) => a.name === 'sharp_face' && a.domain === 2);
   if (b5Sharp) {
     if (b5Sharp.isSingle && b5Sharp.block.size >= 1) {
-      polySmooth.fill(bytes[b5Sharp.block.dataOffset] !== 0 ? 0 : 1);
+      polySmooth.fill(file.source.getUint8(b5Sharp.block.dataOffset) !== 0 ? 0 : 1);
     } else if (b5Sharp.block.size >= totPoly) {
+      const sharpBytes = file.source.readBytes(b5Sharp.block.dataOffset, totPoly);
       for (let i = 0; i < totPoly; i++) {
-        polySmooth[i] = bytes[b5Sharp.block.dataOffset + i] !== 0 ? 0 : 1;
+        polySmooth[i] = sharpBytes[i] !== 0 ? 0 : 1;
       }
     }
   } else {
     const sharpLayer = pdata.find((l) => l.name === 'sharp_face' && l.block !== null);
     if (sharpLayer?.block && sharpLayer.block.size >= totPoly) {
+      const sharpBytes = file.source.readBytes(sharpLayer.block.dataOffset, totPoly);
       for (let i = 0; i < totPoly; i++) {
-        polySmooth[i] = bytes[sharpLayer.block.dataOffset + i] !== 0 ? 0 : 1;
+        polySmooth[i] = sharpBytes[i] !== 0 ? 0 : 1;
       }
     }
   }
@@ -641,7 +677,7 @@ function readRawModernSoaMesh(
     const readMeshAttrName = (fieldName: string): string => {
       const p = me.ptr(fieldName);
       const blk = resolveBlock(file, p, owner);
-      return blk ? readCString(bytes, blk.dataOffset, blk.size) : '';
+      return blk ? readCStringFromSource(file.source, blk.dataOffset, blk.size) : '';
     };
     const defaultUvName =
       readMeshAttrName('default_uv_map_attribute') || readMeshAttrName('active_uv_map_attribute');
@@ -651,10 +687,14 @@ function readRawModernSoaMesh(
       b5UvAttrs[0];
     if (chosenB5Uv && chosenB5Uv.block.size >= actualLoops * 8) {
       loopUVsBlender = new Float32Array(actualLoops * 2);
+      const { view: uvView, offset: uvBase } = file.source.sliceView(
+        chosenB5Uv.block.dataOffset,
+        actualLoops * 8,
+      );
       for (let i = 0; i < actualLoops; i++) {
-        const o = chosenB5Uv.block.dataOffset + i * 8;
-        loopUVsBlender[i * 2] = view.getFloat32(o, le);
-        loopUVsBlender[i * 2 + 1] = view.getFloat32(o + 4, le);
+        const o = uvBase + i * 8;
+        loopUVsBlender[i * 2] = uvView.getFloat32(o, le);
+        loopUVsBlender[i * 2 + 1] = uvView.getFloat32(o + 4, le);
       }
     }
   } else {
@@ -670,19 +710,27 @@ function readRawModernSoaMesh(
     if (chosenUv?.block) {
       if (chosenUv.type === CD_PROP_FLOAT2 && chosenUv.block.size >= actualLoops * 8) {
         loopUVsBlender = new Float32Array(actualLoops * 2);
+        const { view: uvView, offset: uvBase } = file.source.sliceView(
+          chosenUv.block.dataOffset,
+          actualLoops * 8,
+        );
         for (let i = 0; i < actualLoops; i++) {
-          const o = chosenUv.block.dataOffset + i * 8;
-          loopUVsBlender[i * 2] = view.getFloat32(o, le);
-          loopUVsBlender[i * 2 + 1] = view.getFloat32(o + 4, le);
+          const o = uvBase + i * 8;
+          loopUVsBlender[i * 2] = uvView.getFloat32(o, le);
+          loopUVsBlender[i * 2 + 1] = uvView.getFloat32(o + 4, le);
         }
       } else if (chosenUv.type === CD_MLOOPUV) {
         const stride = file.dna.structsByName.get('MLoopUV')?.size ?? 12;
         if (chosenUv.block.size >= actualLoops * stride) {
           loopUVsBlender = new Float32Array(actualLoops * 2);
+          const { view: uvView, offset: uvBase } = file.source.sliceView(
+            chosenUv.block.dataOffset,
+            actualLoops * stride,
+          );
           for (let i = 0; i < actualLoops; i++) {
-            const o = chosenUv.block.dataOffset + i * stride;
-            loopUVsBlender[i * 2] = view.getFloat32(o, le);
-            loopUVsBlender[i * 2 + 1] = view.getFloat32(o + 4, le);
+            const o = uvBase + i * stride;
+            loopUVsBlender[i * 2] = uvView.getFloat32(o, le);
+            loopUVsBlender[i * 2 + 1] = uvView.getFloat32(o + 4, le);
           }
         }
       }
@@ -701,34 +749,42 @@ function readRawModernSoaMesh(
     if (b5ColorAttr.domain === 3) {
       if (b5ColorAttr.dataType === 1 && b5ColorAttr.block.size >= actualLoops * 16) {
         loopColors = new Uint8Array(actualLoops * 4);
+        const { view: cv, offset: co } = file.source.sliceView(
+          b5ColorAttr.block.dataOffset,
+          actualLoops * 16,
+        );
         for (let i = 0; i < actualLoops * 4; i++) {
-          const val = view.getFloat32(b5ColorAttr.block.dataOffset + i * 4, le);
+          const val = cv.getFloat32(co + i * 4, le);
           loopColors[i] = Math.max(0, Math.min(255, Math.round(val * 255)));
         }
       } else if (b5ColorAttr.dataType === 2 && b5ColorAttr.block.size >= actualLoops * 4) {
         loopColors = new Uint8Array(actualLoops * 4);
-        loopColors.set(bytes.subarray(b5ColorAttr.block.dataOffset, b5ColorAttr.block.dataOffset + actualLoops * 4));
+        loopColors.set(file.source.readBytes(b5ColorAttr.block.dataOffset, actualLoops * 4));
       }
     } else if (b5ColorAttr.domain === 0) {
-      // Point-domain vertex color -> expand to corners
       if (b5ColorAttr.dataType === 1 && b5ColorAttr.block.size >= actualVerts * 16) {
         loopColors = new Uint8Array(actualLoops * 4);
+        const { view: cv, offset: co } = file.source.sliceView(
+          b5ColorAttr.block.dataOffset,
+          actualVerts * 16,
+        );
         for (let i = 0; i < actualLoops; i++) {
           const vIdx = loopVerts[i];
-          const srcO = b5ColorAttr.block.dataOffset + vIdx * 16;
+          const srcO = co + vIdx * 16;
           for (let c = 0; c < 4; c++) {
-            loopColors[i * 4 + c] = Math.max(0, Math.min(255, Math.round(view.getFloat32(srcO + c * 4, le) * 255)));
+            loopColors[i * 4 + c] = Math.max(0, Math.min(255, Math.round(cv.getFloat32(srcO + c * 4, le) * 255)));
           }
         }
       } else if (b5ColorAttr.dataType === 2 && b5ColorAttr.block.size >= actualVerts * 4) {
         loopColors = new Uint8Array(actualLoops * 4);
+        const colBytes = file.source.readBytes(b5ColorAttr.block.dataOffset, actualVerts * 4);
         for (let i = 0; i < actualLoops; i++) {
           const vIdx = loopVerts[i];
-          const srcO = b5ColorAttr.block.dataOffset + vIdx * 4;
-          loopColors[i * 4] = bytes[srcO];
-          loopColors[i * 4 + 1] = bytes[srcO + 1];
-          loopColors[i * 4 + 2] = bytes[srcO + 2];
-          loopColors[i * 4 + 3] = bytes[srcO + 3];
+          const srcO = vIdx * 4;
+          loopColors[i * 4] = colBytes[srcO];
+          loopColors[i * 4 + 1] = colBytes[srcO + 1];
+          loopColors[i * 4 + 2] = colBytes[srcO + 2];
+          loopColors[i * 4 + 3] = colBytes[srcO + 3];
         }
       }
     }
@@ -742,24 +798,63 @@ function readRawModernSoaMesh(
     if (lColorLayer?.block) {
       if (lColorLayer.type === CD_PROP_COLOR && lColorLayer.block.size >= actualLoops * 16) {
         loopColors = new Uint8Array(actualLoops * 4);
+        const { view: cv, offset: co } = file.source.sliceView(
+          lColorLayer.block.dataOffset,
+          actualLoops * 16,
+        );
         for (let i = 0; i < actualLoops * 4; i++) {
-          const val = view.getFloat32(lColorLayer.block.dataOffset + i * 4, le);
+          const val = cv.getFloat32(co + i * 4, le);
           loopColors[i] = Math.max(0, Math.min(255, Math.round(val * 255)));
         }
       } else if (lColorLayer.block.size >= actualLoops * 4) {
         loopColors = new Uint8Array(actualLoops * 4);
-        loopColors.set(bytes.subarray(lColorLayer.block.dataOffset, lColorLayer.block.dataOffset + actualLoops * 4));
+        loopColors.set(file.source.readBytes(lColorLayer.block.dataOffset, actualLoops * 4));
       }
     }
   }
 
-  const deformLayer = vdata.find((l) => l.type === CD_MDEFORMVERT && l.dataAddress !== 0n);
-  const deformWeights = extractMeshDeformWeights(
-    file,
-    me,
-    actualVerts,
-    deformLayer?.dataAddress ?? 0n,
-  );
+  // Extract useful custom named Blender 5.x point attributes (e.g. `Group2`, `rest_position`, `tear`)
+  // Limit to lightweight/non-massive meshes (<250k verts) so 1M+ fur meshes don't retain extra attr RAM
+  let pointFloatAttrs: Record<string, Float32Array> | undefined;
+  let pointVec3Attrs: Record<string, Float32Array> | undefined;
+  let edgeVerts: Int32Array | null | undefined;
+  let tearEdgeMask: Uint8Array | null | undefined;
+  if (b5Attrs.length > 0 && actualVerts <= 250_000) {
+    for (const attr of b5Attrs) {
+      if (attr.isSingle || attr.name === 'position' || attr.name.startsWith('.')) continue;
+      if (attr.domain === 0 && attr.dataType === 5 && attr.block.size >= actualVerts * 4) {
+        const arr = new Float32Array(actualVerts);
+        const { view: av, offset: ao } = file.source.sliceView(attr.block.dataOffset, actualVerts * 4);
+        for (let i = 0; i < actualVerts; i++) arr[i] = av.getFloat32(ao + i * 4, le);
+        if (!pointFloatAttrs) pointFloatAttrs = {};
+        pointFloatAttrs[attr.name] = arr;
+      } else if (attr.domain === 0 && attr.dataType === 7 && attr.block.size >= actualVerts * 12) {
+        const arr = new Float32Array(actualVerts * 3);
+        const { view: av, offset: ao } = file.source.sliceView(attr.block.dataOffset, actualVerts * 12);
+        for (let i = 0; i < actualVerts * 3; i++) arr[i] = av.getFloat32(ao + i * 4, le);
+        if (!pointVec3Attrs) pointVec3Attrs = {};
+        pointVec3Attrs[attr.name] = arr;
+      } else if (attr.domain === 1 && attr.name === 'tear' && attr.dataType === 0 && attr.block.size > 0) {
+        tearEdgeMask = file.source.readBytes(attr.block.dataOffset, attr.block.size).slice();
+      }
+    }
+    if (tearEdgeMask) {
+      const evAttr = b5Attrs.find((a) => a.name === '.edge_verts' && a.domain === 1 && !a.isSingle);
+      if (evAttr && evAttr.block.size >= 8) {
+        const edgeCount = Math.floor(evAttr.block.size / 8);
+        edgeVerts = new Int32Array(edgeCount * 2);
+        const { view: ev, offset: eo } = file.source.sliceView(evAttr.block.dataOffset, edgeCount * 8);
+        for (let i = 0; i < edgeCount * 2; i++) edgeVerts[i] = ev.getInt32(eo + i * 4, le);
+      }
+    }
+  }
+
+  const deformLayer = needDeformWeights
+    ? vdata.find((l) => l.type === CD_MDEFORMVERT && l.dataAddress !== 0n)
+    : undefined;
+  const deformWeights = needDeformWeights
+    ? extractMeshDeformWeights(file, me, actualVerts, deformLayer?.dataAddress ?? 0n)
+    : null;
   const shapeKeys = extractMeshShapeKeys(file, keyAddress, actualVerts);
 
   return {
@@ -782,20 +877,31 @@ function readRawModernSoaMesh(
     shapeKeys,
     materialSlots,
     keyAddress,
+    pointFloatAttrs,
+    pointVec3Attrs,
+    edgeVerts,
+    tearEdgeMask,
   };
 }
 
 /**
- * Extracts raw Blender-space mesh topology + deform weights + shape keys for all `ME` blocks.
+ * Extracts raw Blender-space mesh topology + deform weights + shape keys for `ME` blocks.
+ * When `allowedMeshAddrs` is provided, skips unreferenced/hidden meshes completely (critical
+ * for >300MB / 1.73GB paged `.blend` files!).
+ * When `deformMeshAddrs` is provided, only reads heavy `MDeformVert`/`MDeformWeight` arrays
+ * for meshes actually skinned or deformed by vertex-group modifiers.
  */
 export function extractRawMeshes(
   file: BlendFile,
   warnings: BlendWarning[],
+  allowedMeshAddrs?: Set<bigint>,
+  deformMeshAddrs?: Set<bigint>,
 ): Map<bigint, RawMeshData> {
   const rawMeshes = new Map<bigint, RawMeshData>();
   const meshBlocks = file.blocksByCode.get('ME') ?? [];
 
   for (const block of meshBlocks) {
+    if (allowedMeshAddrs && !allowedMeshAddrs.has(block.oldAddress)) continue;
     const me = readBlockStruct(file, block);
     if (!me) continue;
 
@@ -804,10 +910,11 @@ export function extractRawMeshes(
     const rawMats = readPointerArray(file, me.ptr('mat'), totcol, me.ownerAddress);
     const materialSlots: (bigint | null)[] = rawMats.map((addr) => (addr !== 0n ? addr : null));
     const keyAddress = me.ptr('key');
+    const needDeform = !deformMeshAddrs || deformMeshAddrs.has(block.oldAddress);
 
     const raw =
-      readRawLegacyMesh(file, me, name, block.oldAddress, materialSlots, keyAddress) ??
-      readRawModernSoaMesh(file, me, name, block.oldAddress, materialSlots, keyAddress);
+      readRawLegacyMesh(file, me, name, block.oldAddress, materialSlots, keyAddress, needDeform) ??
+      readRawModernSoaMesh(file, me, name, block.oldAddress, materialSlots, keyAddress, needDeform);
 
     if (!raw) {
       warnings.push({
@@ -994,6 +1101,10 @@ export function buildMeshFromRaw(
     const outJoints = skinData ? new Uint16Builder(estVerts * 4) : null;
     const outWeights = skinData ? new Float32Builder(estVerts * 4) : null;
     const outMorphs = shapeKeyDeltasGltf.map(() => new Float32Builder(estVerts * 3));
+    const customFloatKeys = raw.pointFloatAttrs ? Object.keys(raw.pointFloatAttrs) : [];
+    const customVec3Keys = raw.pointVec3Attrs ? Object.keys(raw.pointVec3Attrs) : [];
+    const outCustomFloats = customFloatKeys.map(() => new Float32Builder(estVerts));
+    const outCustomVec3s = customVec3Keys.map(() => new Float32Builder(estVerts * 3));
     const morphBounds = shapeKeyDeltasGltf.map(() => ({
       min: [Infinity, Infinity, Infinity] as [number, number, number],
       max: [-Infinity, -Infinity, -Infinity] as [number, number, number],
@@ -1084,6 +1195,32 @@ export function buildMeshFromRaw(
         if (dx > mb.max[0]) mb.max[0] = dx;
         if (dy > mb.max[1]) mb.max[1] = dy;
         if (dz > mb.max[2]) mb.max[2] = dz;
+      }
+
+      if (raw.pointFloatAttrs && customFloatKeys.length > 0) {
+        for (let ci = 0; ci < customFloatKeys.length; ci++) {
+          const srcArr = raw.pointFloatAttrs[customFloatKeys[ci]];
+          const b = outCustomFloats[ci];
+          const n = b.length + 1;
+          if (n > b.data.length) {
+            const next = new Float32Array(Math.max(n, b.data.length * 2));
+            next.set(b.data.subarray(0, b.length));
+            b.data = next;
+          }
+          b.data[b.length] = srcArr[vIdx] ?? 0;
+          b.length = n;
+        }
+      }
+      if (raw.pointVec3Attrs && customVec3Keys.length > 0) {
+        for (let ci = 0; ci < customVec3Keys.length; ci++) {
+          const srcArr = raw.pointVec3Attrs[customVec3Keys[ci]];
+          // Convert Blender Z-up vec3 -> Y-up (x, z, -y)
+          outCustomVec3s[ci].push3(
+            srcArr[vIdx * 3] ?? 0,
+            srcArr[vIdx * 3 + 2] ?? 0,
+            -(srcArr[vIdx * 3 + 1] ?? 0),
+          );
+        }
       }
 
       if (px < minX) minX = px;
@@ -1186,6 +1323,23 @@ export function buildMeshFromRaw(
       max: morphBounds[idx].max,
     }));
 
+    let customAttributes: Record<string, { itemSize: number; array: Float32Array }> | undefined;
+    if (customFloatKeys.length > 0 || customVec3Keys.length > 0) {
+      customAttributes = {};
+      for (let ci = 0; ci < customFloatKeys.length; ci++) {
+        customAttributes[customFloatKeys[ci]] = {
+          itemSize: 1,
+          array: outCustomFloats[ci].toArray(),
+        };
+      }
+      for (let ci = 0; ci < customVec3Keys.length; ci++) {
+        customAttributes[customVec3Keys[ci]] = {
+          itemSize: 3,
+          array: outCustomVec3s[ci].toArray(),
+        };
+      }
+    }
+
     primitives.push({
       materialSlot: slot,
       positions: outPos.toArray(),
@@ -1196,6 +1350,7 @@ export function buildMeshFromRaw(
       weights: outWeights ? outWeights.toArray() : null,
       morphTargets,
       indices,
+      customAttributes,
       min: [minX, minY, minZ],
       max: [maxX, maxY, maxZ],
     });

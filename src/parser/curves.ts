@@ -1,4 +1,4 @@
-import { readBlockStruct, readCString, readPointerArray, type StructReader } from './sdna.js';
+import { readBlockStruct, readCStringFromSource, readPointerArray, resolveBlock, type StructReader } from './sdna.js';
 import type {
   BlendCurvePath,
   BlendFile,
@@ -71,7 +71,7 @@ function evaluateBezierNurb(file: BlendFile, nurb: StructReader, defaultResolu: 
   const beztAddr = nurb.ptr('bezt');
   if (pntsu < 2 || beztAddr === 0n) return null;
 
-  const beztBlock = file.blockByAddress.get(beztAddr);
+  const beztBlock = resolveBlock(file, beztAddr, nurb.ownerAddress);
   const beztStruct = file.dna.structsByName.get('BezTriple');
   if (!beztBlock || !beztStruct) return null;
 
@@ -93,14 +93,15 @@ function evaluateBezierNurb(file: BlendFile, nurb: StructReader, defaultResolu: 
     radius: number;
   }
   const ctrl: BPt[] = [];
+  const { view: bzView, offset: bzBase } = file.source.sliceView(beztBlock.dataOffset, count * stride);
   for (let i = 0; i < count; i++) {
-    const base = beztBlock.dataOffset + i * stride;
+    const base = bzBase + i * stride;
     const vo = base + vecOff;
-    const r = radOff >= 0 ? file.view.getFloat32(base + radOff, le) : 1;
+    const r = radOff >= 0 ? bzView.getFloat32(base + radOff, le) : 1;
     ctrl.push({
-      hl: [file.view.getFloat32(vo, le), file.view.getFloat32(vo + 4, le), file.view.getFloat32(vo + 8, le)],
-      p: [file.view.getFloat32(vo + 12, le), file.view.getFloat32(vo + 16, le), file.view.getFloat32(vo + 20, le)],
-      hr: [file.view.getFloat32(vo + 24, le), file.view.getFloat32(vo + 28, le), file.view.getFloat32(vo + 32, le)],
+      hl: [bzView.getFloat32(vo, le), bzView.getFloat32(vo + 4, le), bzView.getFloat32(vo + 8, le)],
+      p: [bzView.getFloat32(vo + 12, le), bzView.getFloat32(vo + 16, le), bzView.getFloat32(vo + 20, le)],
+      hr: [bzView.getFloat32(vo + 24, le), bzView.getFloat32(vo + 28, le), bzView.getFloat32(vo + 32, le)],
       radius: Number.isFinite(r) && r > 0 ? r : 1,
     });
   }
@@ -148,7 +149,7 @@ function evaluatePolyOrNurbs(file: BlendFile, nurb: StructReader, defaultResolu:
   const bpAddr = nurb.ptr('bp');
   if (pntsu < 2 || bpAddr === 0n) return null;
 
-  const bpBlock = file.blockByAddress.get(bpAddr);
+  const bpBlock = resolveBlock(file, bpAddr, nurb.ownerAddress);
   const bpStruct = file.dna.structsByName.get('BPoint');
   if (!bpBlock || !bpStruct) return null;
 
@@ -164,15 +165,16 @@ function evaluatePolyOrNurbs(file: BlendFile, nurb: StructReader, defaultResolu:
   const closed = (flagu & 1) !== 0;
 
   const pts: Array<{ x: number; y: number; z: number; w: number; r: number }> = [];
+  const { view: bpView, offset: bpBase } = file.source.sliceView(bpBlock.dataOffset, count * stride);
   for (let i = 0; i < count; i++) {
-    const base = bpBlock.dataOffset + i * stride;
+    const base = bpBase + i * stride;
     const vo = base + vecOff;
-    const r = radOff >= 0 ? file.view.getFloat32(base + radOff, le) : 1;
-    const w = file.view.getFloat32(vo + 12, le);
+    const r = radOff >= 0 ? bpView.getFloat32(base + radOff, le) : 1;
+    const w = bpView.getFloat32(vo + 12, le);
     pts.push({
-      x: file.view.getFloat32(vo, le),
-      y: file.view.getFloat32(vo + 4, le),
-      z: file.view.getFloat32(vo + 8, le),
+      x: bpView.getFloat32(vo, le),
+      y: bpView.getFloat32(vo + 4, le),
+      z: bpView.getFloat32(vo + 8, le),
       w: Number.isFinite(w) && Math.abs(w) > 1e-6 ? w : 1,
       r: Number.isFinite(r) && r > 0 ? r : 1,
     });
@@ -549,7 +551,7 @@ export function extractCurvesAndText(
 
     const name = cu.idName(true) || `Curve_${block.oldAddress.toString(16)}`;
     const totcol = cu.int('totcol', 0);
-    const materialSlots = readPointerArray(file, cu.ptr('mat'), totcol).map((a) => (a !== 0n ? a : null));
+    const materialSlots = readPointerArray(file, cu.ptr('mat'), totcol, cu.ownerAddress).map((a) => (a !== 0n ? a : null));
     const resolu = Math.max(1, cu.int('resolu', 12));
     // Blender DNA uses ext1 for extrude and ext2 for bevel_depth (modern may also expose extrude/bevel_radius)
     const extrude = Math.max(0, cu.float('extrude', cu.float('ext1', 0)));
@@ -558,8 +560,8 @@ export function extractCurvesAndText(
 
     const strPtr = cu.ptr('str');
     if (strPtr !== 0n) {
-      const strBlk = file.blockByAddress.get(strPtr);
-      const textContent = strBlk ? readCString(file.bytes, strBlk.dataOffset, strBlk.size) : '';
+      const strBlk = resolveBlock(file, strPtr, cu.ownerAddress);
+      const textContent = strBlk ? readCStringFromSource(file.source, strBlk.dataOffset, strBlk.size) : '';
       const fsize = cu.float('fsize', 1.0);
       const spacemode = cu.int('spacemode', 0);
       const textMesh = tessellate3DTextToRawMesh(

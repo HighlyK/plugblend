@@ -31,19 +31,27 @@ export {
 export {
   BlendWorkerParser,
   collectTransferables,
+  decodeTiffRgba,
   decompressBlend,
   decompressBlendAsync,
+  decompressSeekableZstdFlat,
   detectBlendCompression,
   detachCompact,
   EventEmitter,
+  FlatBlendByteSource,
   parseBlend,
   parseBlendFile,
   parseBlendHeader,
+  parseZstdSeekTable,
+  SeekableZstdByteSource,
+  type BlendByteSource,
   type BlendWorkerParseMeta,
   type BlendWorkerParseResult,
+  type DecodedRgbaImage,
   type DecompressOptions,
   type DecompressResult,
   type EventHandler,
+  type ZstdSeekFrame,
 } from './core/index.js';
 export type * from './core/types.js';
 
@@ -53,23 +61,28 @@ export {
   applyColorManagement,
   applyProceduralShaderToStandardMaterial,
   BlendLoader,
+  buildAdaptiveMeshOrLod,
   buildThreeSceneFromParsed,
   compileProceduralShaderToTSL,
   createStudioRig,
   GeometryOptimizer,
+  getGeometryTriangleCount,
   MaterialBuilder,
   PostProcessingManager,
+  simplifyBufferGeometry,
+  type AdaptiveLodOptions,
   type AutoInstanceGroup,
   type BlendLoadResult,
   type BuiltBlendScene,
   type BuiltPrimitiveGeometry,
   type MaterialBuildOptions,
   type SceneBuildOptions,
+  type SimplifyOptions,
   type StudioRig,
   type ThreeBlendLoaderOptions,
 } from './three/index.js';
 
-// 4. Performance Engine, Presets, Adaptive DPR, Render Loop, HUD & Disposal
+// 4. Performance Engine, Presets, Adaptive DPR, Render Loop, HUD, Streaming & Disposal
 export {
   PERFORMANCE_PRESETS,
   PerformanceHUD,
@@ -79,9 +92,13 @@ export {
   resolvePerformanceSettings,
   ResourceTracker,
   SHADOW_MAP_SIZES,
+  StreamingManager,
   type DeviceProfile,
   type Disposable,
   type RenderLoopCallbacks,
+  type StreamingManagerOptions,
+  type StreamingStats,
+  type StreamMeshDescriptor,
 } from './performance/index.js';
 
 // 5. Interactive & Reactive Controls

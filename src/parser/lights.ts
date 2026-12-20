@@ -57,9 +57,7 @@ function evaluateLightNodeTree(
 } {
   const nt = readPointerStruct(file, nodeTreeAddr, 'bNodeTree');
   if (!nt) return {};
-
-  const offsetMap = new Map<number, bigint>();
-  for (const blk of file.blocks) offsetMap.set(blk.dataOffset, blk.oldAddress);
+  const treeOwner = nt.ownerAddress;
 
   interface LNode {
     addr: bigint;
@@ -75,11 +73,11 @@ function evaluateLightNodeTree(
 
   const nodes = new Map<bigint, LNode>();
   for (const nr of nt.listBase('nodes', 'bNode')) {
-    const addr = offsetMap.get(nr.baseOffset);
+    const addr = nr.blockAddress;
     if (!addr) continue;
     const inputs = [];
     for (const sr of nr.listBase('inputs', 'bNodeSocket')) {
-      const sAddr = offsetMap.get(sr.baseOffset);
+      const sAddr = sr.blockAddress;
       if (!sAddr) continue;
       const stype = sr.int('type', -1);
       const dv = sr.ptr('default_value');
@@ -87,9 +85,9 @@ function evaluateLightNodeTree(
       let rgbaVal: [number, number, number, number] | null = null;
       if (dv !== 0n) {
         if (stype === 0) {
-          floatVal = readPointerStruct(file, dv, 'bNodeSocketValueFloat')?.float('value', 0) ?? null;
+          floatVal = readPointerStruct(file, dv, 'bNodeSocketValueFloat', treeOwner)?.float('value', 0) ?? null;
         } else if (stype === 2) {
-          const arr = readPointerStruct(file, dv, 'bNodeSocketValueRGBA')?.floatArray('value') ?? [];
+          const arr = readPointerStruct(file, dv, 'bNodeSocketValueRGBA', treeOwner)?.floatArray('value') ?? [];
           if (arr.length >= 4) rgbaVal = [arr[0], arr[1], arr[2], arr[3]];
         }
       }

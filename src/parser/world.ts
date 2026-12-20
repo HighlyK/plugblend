@@ -36,11 +36,11 @@ function readSocketList(
   file: BlendFile,
   nodeReader: NonNullable<ReturnType<typeof readBlockStruct>>,
   field: 'inputs' | 'outputs',
-  offsetMap: Map<number, bigint>,
+  ownerAddress: bigint,
 ): WorldSocket[] {
   const out: WorldSocket[] = [];
   for (const sr of nodeReader.listBase(field, 'bNodeSocket')) {
-    const addr = offsetMap.get(sr.baseOffset);
+    const addr = sr.blockAddress;
     if (!addr) continue;
     const stype = sr.int('type', -1);
     const dv = sr.ptr('default_value');
@@ -49,12 +49,12 @@ function readSocketList(
     let rgbaVal: [number, number, number, number] | null = null;
     if (dv !== 0n) {
       if (stype === 0) {
-        floatVal = readPointerStruct(file, dv, 'bNodeSocketValueFloat')?.float('value', 0) ?? null;
+        floatVal = readPointerStruct(file, dv, 'bNodeSocketValueFloat', ownerAddress)?.float('value', 0) ?? null;
       } else if (stype === 1) {
-        const arr = readPointerStruct(file, dv, 'bNodeSocketValueVector')?.floatArray('value') ?? [];
+        const arr = readPointerStruct(file, dv, 'bNodeSocketValueVector', ownerAddress)?.floatArray('value') ?? [];
         if (arr.length >= 3) vecVal = [arr[0], arr[1], arr[2]];
       } else if (stype === 2) {
-        const arr = readPointerStruct(file, dv, 'bNodeSocketValueRGBA')?.floatArray('value') ?? [];
+        const arr = readPointerStruct(file, dv, 'bNodeSocketValueRGBA', ownerAddress)?.floatArray('value') ?? [];
         if (arr.length >= 4) rgbaVal = [arr[0], arr[1], arr[2], arr[3]];
       }
     }
@@ -84,9 +84,6 @@ export function extractWorlds(
   const worldBlocks = file.blocksByCode.get('WO') ?? [];
   if (worldBlocks.length === 0) return worlds;
 
-  const offsetMap = new Map<number, bigint>();
-  for (const blk of file.blocks) offsetMap.set(blk.dataOffset, blk.oldAddress);
-
   for (const block of worldBlocks) {
     const wo = readBlockStruct(file, block);
     if (!wo) continue;
@@ -109,19 +106,20 @@ export function extractWorlds(
 
     const ntAddr = wo.ptr('nodetree');
     if (useNodes && ntAddr !== 0n) {
-      const nt = readPointerStruct(file, ntAddr, 'bNodeTree');
+      const nt = readPointerStruct(file, ntAddr, 'bNodeTree', wo.ownerAddress);
       if (nt) {
+        const treeOwner = nt.ownerAddress;
         const nodes = new Map<bigint, WorldNode>();
         for (const nr of nt.listBase('nodes', 'bNode')) {
-          const addr = offsetMap.get(nr.baseOffset);
+          const addr = nr.blockAddress;
           if (!addr) continue;
           nodes.set(addr, {
             addr,
             idname: nr.string('idname'),
             idPtr: nr.ptr('id'),
             storagePtr: nr.ptr('storage'),
-            inputs: readSocketList(file, nr, 'inputs', offsetMap),
-            outputs: readSocketList(file, nr, 'outputs', offsetMap),
+            inputs: readSocketList(file, nr, 'inputs', treeOwner),
+            outputs: readSocketList(file, nr, 'outputs', treeOwner),
           });
         }
 

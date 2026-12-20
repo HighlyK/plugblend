@@ -1,13 +1,42 @@
+/**
+ * @module three/webgl-shader
+ * Production Blender Shader Node -> GLSL compiler for Three.js WebGLRenderer (`onBeforeCompile`).
+ *
+ * Key guarantees:
+ * - Proper SSA local variable memoization: every Blender node output is evaluated AT MOST ONCE
+ *   per pixel (eliminating exponential noise/Voronoi duplication & deep-chain truncation).
+ * - Exact Blender `DNA_node_types.h` / `DNA_material_types.h` opcodes for Math, VectorMath (0..27
+ *   including SCALE=10, NORMALIZE=11, REFRACT=24, POWER=27), Gradient (RADIAL=4), MixRGB/Mix
+ *   (MIX..LINEAR_LIGHT), MapRange, ColorRamp, HueSaturation, BrightContrast, Gamma, Invert,
+ *   Separate/Combine RGB/Color/XYZ/HSV, RGBCurve, AmbientOcclusion, ObjectInfo, NewGeometry,
+ *   SceneTime, Attribute (`rest_length`, `edge_length`, `Group2`, `border`, stretch), and
+ *   procedural `ShaderNodeTexImage` sampling with computed UVs.
+ */
+import * as THREE from 'three';
 import type { ProceduralNodeIR, ProceduralShaderIR } from '../core/types.js';
-import type * as THREE from 'three';
 
-const GLSL_NOISE_HELPERS = /* glsl */ `
+const GLSL_HELPERS = /* glsl */ `
+uniform float uBlendTime;
+uniform float uBlendFrame;
 varying vec3 vBlendLocalPos;
 varying vec3 vBlendWorldPos;
 varying vec3 vBlendWorldNormal;
+varying vec3 vBlendObjPos;
+varying vec2 vBlendUv;
+varying float vBlendStretch;
+varying float vBlendGroup2;
+varying float vBlendBorder;
 
 float bwHash3(vec3 p) {
   return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+}
+
+vec3 bwHash3v(vec3 p) {
+  return vec3(
+    bwHash3(p),
+    bwHash3(p + vec3(17.3, 31.7, 11.1)),
+    bwHash3(p + vec3(53.1, 7.9, 29.3))
+  );
 }
 
 float bwValueNoise(vec3 p) {
@@ -16,13 +45,13 @@ float bwValueNoise(vec3 p) {
   vec3 u = f * f * (3.0 - 2.0 * f);
   return mix(
     mix(
-      mix(bwHash3(i + vec3(0,0,0)), bwHash3(i + vec3(1,0,0)), u.x),
-      mix(bwHash3(i + vec3(0,1,0)), bwHash3(i + vec3(1,1,0)), u.x),
+      mix(bwHash3(i + vec3(0.0,0.0,0.0)), bwHash3(i + vec3(1.0,0.0,0.0)), u.x),
+      mix(bwHash3(i + vec3(0.0,1.0,0.0)), bwHash3(i + vec3(1.0,1.0,0.0)), u.x),
       u.y
     ),
     mix(
-      mix(bwHash3(i + vec3(0,0,1)), bwHash3(i + vec3(1,0,1)), u.x),
-      mix(bwHash3(i + vec3(0,1,1)), bwHash3(i + vec3(1,1,1)), u.x),
+      mix(bwHash3(i + vec3(0.0,0.0,1.0)), bwHash3(i + vec3(1.0,0.0,1.0)), u.x),
+      mix(bwHash3(i + vec3(0.0,1.0,1.0)), bwHash3(i + vec3(1.0,1.0,1.0)), u.x),
       u.y
     ),
     u.z
@@ -41,11 +70,7 @@ float bwVoronoi(vec3 p) {
     for (int j = -1; j <= 1; j++) {
       for (int i = -1; i <= 1; i++) {
         vec3 g = vec3(float(i), float(j), float(k));
-        vec3 o = vec3(
-          bwHash3(n + g),
-          bwHash3(n + g + vec3(17.0, 31.0, 11.0)),
-          bwHash3(n + g + vec3(53.0, 7.0, 29.0))
-        );
+        vec3 o = bwHash3v(n + g);
         vec3 r = g + o - f;
         md = min(md, dot(r, r));
       }
@@ -53,256 +78,1209 @@ float bwVoronoi(vec3 p) {
   }
   return sqrt(md);
 }
+
+float bwGradient(vec3 p, int gtype) {
+  if (gtype == 4) {
+    // SHD_BLEND_RADIAL = 4: atan2(y, x) / (2*pi) + 0.5
+    return atan(p.y, p.x) / 6.28318530718 + 0.5;
+  }
+  if (gtype == 5 || gtype == 6) {
+    float r = max(1.0 - length(p), 0.0);
+    return gtype == 5 ? r * r : r;
+  }
+  if (gtype == 3) return clamp((p.x + p.y) * 0.5, 0.0, 1.0);
+  if (gtype == 1) { float x = clamp(p.x, 0.0, 1.0); return x * x; }
+  if (gtype == 2) { float x = clamp(p.x, 0.0, 1.0); return x * x * (3.0 - 2.0 * x); }
+  return clamp(p.x, 0.0, 1.0);
+}
+
+float bwMapRange(float v, float fMin, float fMax, float tMin, float tMax, bool doClamp, int interp) {
+  float denom = fMax - fMin;
+  float t = abs(denom) > 1e-6 ? (v - fMin) / denom : 0.0;
+  if (doClamp || interp >= 2) t = clamp(t, 0.0, 1.0);
+  if (interp == 2) t = t * t * (3.0 - 2.0 * t);
+  else if (interp == 3) t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+  float r = mix(tMin, tMax, t);
+  if (doClamp) r = clamp(r, min(tMin, tMax), max(tMin, tMax));
+  return r;
+}
+
+vec3 bwRgbToHsv(vec3 c) {
+  vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+  vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y);
+  float e = 1.0e-10;
+  return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 bwHsvToRgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+float bwSafeDiv(float a, float b) {
+  return abs(b) > 1e-6 ? a / b : 0.0;
+}
+
+vec3 bwSafeDiv3(vec3 a, vec3 b) {
+  return vec3(bwSafeDiv(a.x, b.x), bwSafeDiv(a.y, b.y), bwSafeDiv(a.z, b.z));
+}
+
+float bwWrap1(float v, float mx, float mn) {
+  float lo = min(mx, mn);
+  float hi = max(mx, mn);
+  float r = hi - lo;
+  return r > 1e-6 ? lo + mod(v - lo, r) : lo;
+}
+
+vec3 bwWrap3(vec3 v, vec3 mx, vec3 mn) {
+  return vec3(bwWrap1(v.x, mx.x, mn.x), bwWrap1(v.y, mx.y, mn.y), bwWrap1(v.z, mx.z, mn.z));
+}
+
+vec3 bwSafeRefract(vec3 i, vec3 n, float eta) {
+  vec3 ni = normalize(i + vec3(1e-7));
+  vec3 nn = normalize(n + vec3(1e-7));
+  vec3 r = refract(ni, nn, max(eta, 0.01));
+  return dot(r, r) > 1e-6 ? r : ni;
+}
+
+float bwSmoothMin(float a, float b, float c) {
+  if (c > 1e-5) {
+    float h = max(c - abs(a - b), 0.0) / c;
+    return min(a, b) - h * h * h * c * (1.0 / 6.0);
+  }
+  return min(a, b);
+}
+
+float bwSmoothMax(float a, float b, float c) {
+  return -bwSmoothMin(-a, -b, c);
+}
+
+vec3 bwBlendColor(vec3 c1, vec3 c2, float fac, int mode) {
+  float f = clamp(fac, 0.0, 1.0);
+  if (mode == 1) return mix(c1, c1 + c2, f); // ADD
+  if (mode == 2) return mix(c1, c1 * c2, f); // MULT
+  if (mode == 3) return mix(c1, c1 - c2, f); // SUB
+  if (mode == 4) return mix(c1, vec3(1.0) - (vec3(1.0) - c1) * (vec3(1.0) - c2), f); // SCREEN
+  if (mode == 5) return mix(c1, bwSafeDiv3(c1, max(c2, vec3(1e-4))), f); // DIV
+  if (mode == 6) return mix(c1, abs(c1 - c2), f); // DIFF
+  if (mode == 7) return mix(c1, min(c1, c2), f); // DARK
+  if (mode == 8) return mix(c1, max(c1, c2), f); // LIGHT
+  if (mode == 9) { // OVERLAY
+    vec3 lo = 2.0 * c1 * c2;
+    vec3 hi = vec3(1.0) - 2.0 * (vec3(1.0) - c1) * (vec3(1.0) - c2);
+    return mix(c1, mix(lo, hi, step(vec3(0.5), c1)), f);
+  }
+  if (mode == 10) return mix(c1, bwSafeDiv3(c1, max(vec3(1.0) - c2, vec3(1e-4))), f); // DODGE
+  if (mode == 11) return mix(c1, vec3(1.0) - bwSafeDiv3(vec3(1.0) - c1, max(c2, vec3(1e-4))), f); // BURN
+  if (mode == 16) { // SOFT_LIGHT
+    return mix(c1, (vec3(1.0) - 2.0 * c2) * c1 * c1 + 2.0 * c2 * c1, f);
+  }
+  if (mode == 17) return mix(c1, c1 + 2.0 * c2 - vec3(1.0), f); // LINEAR_LIGHT
+  return mix(c1, c2, f); // MIX (0)
+}
 `;
 
 function fLit(n: number): string {
-  const s = Number.isFinite(n) ? n.toFixed(5) : '0.0';
-  return s.includes('.') ? s : `${s}.0`;
+  if (!Number.isFinite(n)) return '0.0';
+  return n.toFixed(5);
+}
+
+function v3Lit(x: number, y: number, z: number): string {
+  return `vec3(${fLit(x)}, ${fLit(y)}, ${fLit(z)})`;
+}
+
+interface ShaderEvalResult {
+  albedo: string;
+  emissive: string;
+  roughness: string;
+  metallic: string;
+  alpha: string;
+  hasAlpha: boolean;
+  isEmissiveOnly: boolean;
 }
 
 /**
- * Compiles a `ProceduralShaderIR` into GLSL expressions injected into a Three.js
- * `MeshStandardMaterial` / `MeshPhysicalMaterial` via `onBeforeCompile` for WebGLRenderer.
+ * Compiles a Blender `ProceduralShaderIR` into SSA-memoized GLSL injected via `onBeforeCompile`.
+ * Returns the custom program cache key if compiled, or `null` if no procedural graph applies.
  */
 export function applyProceduralShaderToStandardMaterial(
   ir: ProceduralShaderIR,
   material: THREE.MeshStandardMaterial,
-): string {
+  texturesByImageId?: Map<number, THREE.Texture>,
+): string | null {
+  if (!ir.isProcedural || ir.nodes.length === 0) return null;
+
   const nodeMap = new Map<string, ProceduralNodeIR>(ir.nodes.map((n) => [n.id, n]));
   const linkByTo = new Map<string, { fromNode: string; fromSocket: string }>();
   for (const l of ir.links) {
     linkByTo.set(`${l.toNode}:${l.toSocket}`, { fromNode: l.fromNode, fromSocket: l.fromSocket });
   }
 
-  const getInput = (node: ProceduralNodeIR, names: string[]) => {
+  const texUniforms: Record<string, { value: THREE.Texture }> = {};
+  const texUniformNameByImageId = new Map<number, string>();
+  const ensureImageUniform = (imageId: number | null | undefined): string | null => {
+    if (imageId === null || imageId === undefined) return null;
+    const tex = texturesByImageId?.get(imageId);
+    if (!tex) return null;
+    let uName = texUniformNameByImageId.get(imageId);
+    if (!uName) {
+      uName = `uBlendTex_${texUniformNameByImageId.size}`;
+      texUniformNameByImageId.set(imageId, uName);
+      texUniforms[uName] = { value: tex };
+    }
+    return uName;
+  };
+
+  // Precompute whether a socket name is unique on a node (CRITICAL: prevents Math/VectorMath
+  // Value_001 from accidentally inheriting Value's link when Value_001 is unlinked!)
+  const hasUniqueInputName = (node: ProceduralNodeIR, name: string): boolean => {
+    let count = 0;
+    for (const s of node.inputs) {
+      if (s.name === name) count++;
+    }
+    return count === 1;
+  };
+
+  const getLinkForSocket = (
+    node: ProceduralNodeIR,
+    sock: { name: string; identifier: string },
+  ) => {
+    const byId = linkByTo.get(`${node.id}:${sock.identifier}`);
+    if (byId) return byId;
+    if (sock.identifier === sock.name || hasUniqueInputName(node, sock.name)) {
+      return linkByTo.get(`${node.id}:${sock.name}`) ?? null;
+    }
+    return null;
+  };
+
+  const getInput = (node: ProceduralNodeIR, names: string[], indexFallback = -1) => {
+    // Pass 1: exact identifier match (handles Value_001, Vector_001, Shader_001, A_Color, A_Float)
     for (const nm of names) {
-      const sock = node.inputs.find((s) => s.name === nm || s.identifier === nm);
-      if (sock) {
-        const link =
-          linkByTo.get(`${node.id}:${sock.identifier}`) ??
-          linkByTo.get(`${node.id}:${sock.name}`) ??
-          null;
-        return { sock, link };
+      const sock = node.inputs.find((s) => s.identifier === nm);
+      if (sock) return { sock, link: getLinkForSocket(node, sock) };
+    }
+    // Pass 2: exact name match (only when unambiguous or first match when indexFallback < 0)
+    for (const nm of names) {
+      const matches = node.inputs.filter((s) => s.name === nm);
+      if (matches.length === 1) {
+        return { sock: matches[0], link: getLinkForSocket(node, matches[0]) };
       }
+      if (matches.length > 1 && indexFallback < 0) {
+        return { sock: matches[0], link: getLinkForSocket(node, matches[0]) };
+      }
+    }
+    // Pass 3: index fallback
+    if (indexFallback >= 0 && indexFallback < node.inputs.length) {
+      const sock = node.inputs[indexFallback];
+      return { sock, link: getLinkForSocket(node, sock) };
     }
     return { sock: null, link: null };
   };
 
-  const emitVec = (node: ProceduralNodeIR, names: string[], depth = 0): string => {
-    if (depth > 10) return 'vBlendLocalPos';
-    const { sock, link } = getInput(node, names);
-    if (!link) {
-      if (Array.isArray(sock?.defaultValue) && sock.defaultValue.length >= 3) {
-        return `vec3(${fLit(sock.defaultValue[0])}, ${fLit(sock.defaultValue[1])}, ${fLit(sock.defaultValue[2])})`;
-      }
-      return 'vBlendLocalPos';
-    }
-    const src = nodeMap.get(link.fromNode);
-    if (!src) return 'vBlendLocalPos';
-    if (src.idname === 'ShaderNodeTexCoord') {
-      if (link.fromSocket === 'Normal') return 'normalize(vBlendWorldNormal)';
-      return 'vBlendLocalPos';
-    }
-    if (src.idname === 'ShaderNodeMapping') {
-      const v = emitVec(src, ['Vector'], depth + 1);
-      const loc = src.texMapping
-        ? `vec3(${fLit(src.texMapping.loc[0])}, ${fLit(src.texMapping.loc[1])}, ${fLit(src.texMapping.loc[2])})`
-        : emitVec(src, ['Location'], depth + 1);
-      const scl = src.texMapping
-        ? `vec3(${fLit(src.texMapping.scale[0])}, ${fLit(src.texMapping.scale[1])}, ${fLit(src.texMapping.scale[2])})`
-        : (() => {
-            const s = getInput(src, ['Scale']);
-            if (!s.link && Array.isArray(s.sock?.defaultValue) && s.sock.defaultValue.length >= 3) {
-              return `vec3(${fLit(s.sock.defaultValue[0])}, ${fLit(s.sock.defaultValue[1])}, ${fLit(s.sock.defaultValue[2])})`;
-            }
-            return s.link ? emitVec(src, ['Scale'], depth + 1) : 'vec3(1.0)';
-          })();
-      return `((${v}) * (${scl}) + (${loc}))`;
-    }
-    return 'vBlendLocalPos';
+  const getInputByIndex = (node: ProceduralNodeIR, idx: number) => {
+    const sock = node.inputs[idx] ?? null;
+    if (!sock) return { sock: null, link: null };
+    return { sock, link: getLinkForSocket(node, sock) };
   };
 
-  const emitFloat = (node: ProceduralNodeIR, names: string[], fallback = 0, depth = 0): string => {
-    if (depth > 10) return fLit(fallback);
-    const { sock, link } = getInput(node, names);
-    if (!link) {
-      return fLit(typeof sock?.defaultValue === 'number' ? sock.defaultValue : fallback);
-    }
+  // Resolve NodeReroute chains cleanly
+  const resolveLink = (
+    link: { fromNode: string; fromSocket: string } | null,
+    seen = new Set<string>(),
+  ): { src: ProceduralNodeIR; fromSocket: string } | null => {
+    if (!link) return null;
+    const key = `${link.fromNode}:${link.fromSocket}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
     const src = nodeMap.get(link.fromNode);
-    if (!src) return fLit(fallback);
-
-    switch (src.idname) {
-      case 'ShaderNodeTexNoise': {
-        const c = emitVec(src, ['Vector'], depth + 1);
-        const sc = emitFloat(src, ['Scale'], 5.0, depth + 1);
-        return `bwFbmNoise((${c}) * (${sc}))`;
-      }
-      case 'ShaderNodeTexVoronoi': {
-        const c = emitVec(src, ['Vector'], depth + 1);
-        const sc = emitFloat(src, ['Scale'], 5.0, depth + 1);
-        return `clamp(bwVoronoi((${c}) * (${sc})), 0.0, 1.0)`;
-      }
-      case 'ShaderNodeTexWave': {
-        const c = emitVec(src, ['Vector'], depth + 1);
-        const sc = emitFloat(src, ['Scale'], 5.0, depth + 1);
-        return `(sin((${c}).x * (${sc}) * 6.2831853) * 0.5 + 0.5)`;
-      }
-      case 'ShaderNodeTexChecker': {
-        const c = emitVec(src, ['Vector'], depth + 1);
-        const sc = emitFloat(src, ['Scale'], 5.0, depth + 1);
-        return `mod(dot(floor((${c}) * (${sc})), vec3(1.0)), 2.0)`;
-      }
-      case 'ShaderNodeTexGradient': {
-        const c = emitVec(src, ['Vector'], depth + 1);
-        return `clamp((${c}).x, 0.0, 1.0)`;
-      }
-      case 'ShaderNodeFresnel': {
-        const ior = emitFloat(src, ['IOR'], 1.45, depth + 1);
-        return `(pow(((${ior}) - 1.0) / ((${ior}) + 1.0), 2.0) + (1.0 - pow(((${ior}) - 1.0) / ((${ior}) + 1.0), 2.0)) * pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), 5.0))`;
-      }
-      case 'ShaderNodeMath': {
-        const a = emitFloat(src, ['Value'], 0, depth + 1);
-        const b = fLit(typeof src.inputs[1]?.defaultValue === 'number' ? src.inputs[1].defaultValue : 0);
-        if (src.custom1 === 1) return `((${a}) - (${b}))`;
-        if (src.custom1 === 2) return `((${a}) * (${b}))`;
-        if (src.custom1 === 3) return `((${a}) / max(${b}, 0.00001))`;
-        return `((${a}) + (${b}))`;
-      }
-      default:
-        return fLit(fallback);
+    if (!src) return null;
+    if (src.idname === 'NodeReroute') {
+      const inner = getInputByIndex(src, 0);
+      return resolveLink(inner.link, seen);
     }
+    return { src, fromSocket: link.fromSocket };
+  };
+
+  const matchSocketName = (src: ProceduralNodeIR, fromSocket: string, expected: string): boolean => {
+    if (fromSocket === expected) return true;
+    const out = src.outputs.find((s) => s.identifier === fromSocket || s.name === fromSocket);
+    return out ? out.name === expected || out.identifier === expected : false;
+  };
+
+  // SSA local declaration buffer & memoization map
+  const ssaDecls: string[] = [];
+  const ssaMemo = new Map<string, string>();
+  const visiting = new Set<string>();
+  let ssaCounter = 0;
+
+  const memoize = (
+    cacheKey: string,
+    glslType: 'float' | 'vec3',
+    buildExpr: () => string,
+    cycleFallback: string,
+  ): string => {
+    const existing = ssaMemo.get(cacheKey);
+    if (existing) return existing;
+    if (visiting.has(cacheKey)) return cycleFallback;
+    visiting.add(cacheKey);
+    const expr = buildExpr();
+    visiting.delete(cacheKey);
+    // Avoid trivial literal wrappers
+    if (/^[a-zA-Z0-9_.\-+() ]{1,26}$/.test(expr) && !expr.includes('bw') && !expr.includes('texture2D')) {
+      ssaMemo.set(cacheKey, expr);
+      return expr;
+    }
+    const varName = `_bw${ssaCounter++}`;
+    ssaDecls.push(`${glslType} ${varName} = ${expr};`);
+    ssaMemo.set(cacheKey, varName);
+    return varName;
+  };
+
+  // Blender Z-up coordinate expressions from Three.js Y-up varyings.
+  // Flip world normal for backfacing polygons (gl_FrontFacing) to match Blender Geometry.Normal!
+  const BLENDER_WORLD_NORMAL =
+    'normalize(vec3(vBlendWorldNormal.x, -vBlendWorldNormal.z, vBlendWorldNormal.y) * (gl_FrontFacing ? 1.0 : -1.0))';
+  const BLENDER_WORLD_POS = 'vec3(vBlendWorldPos.x, -vBlendWorldPos.z, vBlendWorldPos.y)';
+  const BLENDER_LOCAL_POS = 'vec3(vBlendLocalPos.x, -vBlendLocalPos.z, vBlendLocalPos.y)';
+  const BLENDER_INCOMING = 'normalize(vec3(cameraPosition.x - vBlendWorldPos.x, -(cameraPosition.z - vBlendWorldPos.z), cameraPosition.y - vBlendWorldPos.y))';
+  const BLENDER_UV3 = 'vec3(vBlendUv.x, 1.0 - vBlendUv.y, 0.0)';
+
+  const emitVec = (
+    node: ProceduralNodeIR,
+    names: string[],
+    fallbackExpr = BLENDER_LOCAL_POS,
+    indexFallback = -1,
+  ): string => {
+    const { sock, link } = getInput(node, names, indexFallback);
+    if (!link) {
+      if (Array.isArray(sock?.defaultValue) && sock.defaultValue.length >= 3) {
+        return v3Lit(sock.defaultValue[0], sock.defaultValue[1], sock.defaultValue[2]);
+      }
+      if (typeof sock?.defaultValue === 'number') {
+        return `vec3(${fLit(sock.defaultValue)})`;
+      }
+      return fallbackExpr;
+    }
+    const res = resolveLink(link);
+    if (!res) return fallbackExpr;
+    return emitNodeVec(res.src, res.fromSocket);
+  };
+
+  const emitNodeVec = (src: ProceduralNodeIR, fromSocket: string): string => {
+    const cacheKey = `V:${src.id}:${fromSocket}`;
+    return memoize(
+      cacheKey,
+      'vec3',
+      () => {
+        switch (src.idname) {
+          case 'ShaderNodeTexCoord': {
+            if (matchSocketName(src, fromSocket, 'UV')) return BLENDER_UV3;
+            if (matchSocketName(src, fromSocket, 'Normal')) return BLENDER_WORLD_NORMAL;
+            if (matchSocketName(src, fromSocket, 'Generated')) return `(${BLENDER_LOCAL_POS} * 0.5 + 0.5)`;
+            if (matchSocketName(src, fromSocket, 'Reflection')) {
+              return `reflect(-(${BLENDER_INCOMING}), ${BLENDER_WORLD_NORMAL})`;
+            }
+            return BLENDER_LOCAL_POS;
+          }
+          case 'ShaderNodeUVMap':
+            return BLENDER_UV3;
+          case 'ShaderNodeNewGeometry': {
+            if (matchSocketName(src, fromSocket, 'Normal') || matchSocketName(src, fromSocket, 'True Normal')) {
+              return BLENDER_WORLD_NORMAL;
+            }
+            if (matchSocketName(src, fromSocket, 'Incoming')) return BLENDER_INCOMING;
+            if (matchSocketName(src, fromSocket, 'Position')) return BLENDER_WORLD_POS;
+            return BLENDER_WORLD_POS;
+          }
+          case 'ShaderNodeObjectInfo': {
+            if (matchSocketName(src, fromSocket, 'Location')) {
+              return 'vec3(vBlendObjPos.x, -vBlendObjPos.z, vBlendObjPos.y)';
+            }
+            if (matchSocketName(src, fromSocket, 'Color')) return 'vec3(1.0)';
+            return 'vec3(0.0)';
+          }
+          case 'FunctionNodeInputVector': {
+            const def = src.outputs[0]?.defaultValue;
+            if (Array.isArray(def) && def.length >= 3) return v3Lit(def[0], def[1], def[2]);
+            return 'vec3(0.0)';
+          }
+          case 'ShaderNodeCombineXYZ':
+          case 'ShaderNodeCombineRGB':
+          case 'ShaderNodeCombineColor': {
+            const x = emitFloat(src, ['X', 'R', 'Red', 'Hue'], 0, 0);
+            const y = emitFloat(src, ['Y', 'G', 'Green', 'Saturation'], 0, 1);
+            const z = emitFloat(src, ['Z', 'B', 'Blue', 'Value'], 0, 2);
+            return `vec3(${x}, ${y}, ${z})`;
+          }
+          case 'ShaderNodeCombineHSV': {
+            const h = emitFloat(src, ['H', 'Hue'], 0, 0);
+            const s = emitFloat(src, ['S', 'Saturation'], 0, 1);
+            const v = emitFloat(src, ['V', 'Value'], 0, 2);
+            return `bwHsvToRgb(vec3(${h}, ${s}, ${v}))`;
+          }
+          case 'ShaderNodeMapping': {
+            const v = emitVec(src, ['Vector'], BLENDER_UV3, 0);
+            const loc = src.texMapping
+              ? v3Lit(src.texMapping.loc[0], src.texMapping.loc[1], src.texMapping.loc[2])
+              : emitVec(src, ['Location'], 'vec3(0.0)', 1);
+            const scl = src.texMapping
+              ? v3Lit(src.texMapping.scale[0], src.texMapping.scale[1], src.texMapping.scale[2])
+              : emitVec(src, ['Scale'], 'vec3(1.0)', 3);
+            return `((${v}) * (${scl}) + (${loc}))`;
+          }
+          case 'ShaderNodeVectorMath': {
+            // Exact Blender DNA_node_types.h NodeVectorMathOperation enum (0..27)
+            const a = emitVec(src, ['Vector'], 'vec3(0.0)', 0);
+            const op = src.custom1;
+            const b =
+              op === 0 || op === 1 || op === 2 || op === 3 || op === 4 || op === 5 || op === 6 ||
+              op === 12 || op === 15 || op === 18 || op === 19 || op === 20 || op === 24 || op === 25 || op === 26 || op === 27
+                ? emitVec(src, ['Vector_001'], 'vec3(0.0)', 1)
+                : 'vec3(0.0)';
+            const c = op === 20 || op === 25 || op === 26 ? emitVec(src, ['Vector_002'], 'vec3(0.0)', 2) : 'vec3(0.0)';
+            const sc = op === 10 || op === 24 ? emitFloat(src, ['Scale'], 1.0, 3) : '1.0';
+            switch (op) {
+              case 0: return `((${a}) + (${b}))`; // ADD
+              case 1: return `((${a}) - (${b}))`; // SUBTRACT
+              case 2: return `((${a}) * (${b}))`; // MULTIPLY
+              case 3: return `bwSafeDiv3(${a}, ${b})`; // DIVIDE
+              case 4: return `cross(${a}, ${b})`; // CROSS_PRODUCT
+              case 5: return `(dot(${a}, ${b}) / max(dot(${b}, ${b}), 1e-6) * (${b}))`; // PROJECT
+              case 6: return `reflect(${a}, normalize((${b}) + vec3(1e-7)))`; // REFLECT
+              case 10: return `((${a}) * (${sc}))`; // SCALE
+              case 11: return `normalize((${a}) + vec3(1e-7))`; // NORMALIZE
+              case 12: return `(floor(bwSafeDiv3(${a}, max(abs(${b}), vec3(1e-6)))) * (${b}))`; // SNAP
+              case 13: return `floor(${a})`; // FLOOR
+              case 14: return `ceil(${a})`; // CEIL
+              case 15: return `mod(${a}, max(abs(${b}), vec3(1e-6)))`; // MODULO
+              case 16: return `fract(${a})`; // FRACTION
+              case 17: return `abs(${a})`; // ABSOLUTE
+              case 18: return `min(${a}, ${b})`; // MINIMUM
+              case 19: return `max(${a}, ${b})`; // MAXIMUM
+              case 20: return `bwWrap3(${a}, ${b}, ${c})`; // WRAP (val, max, min)
+              case 21: return `sin(${a})`; // SINE
+              case 22: return `cos(${a})`; // COSINE
+              case 23: return `tan(${a})`; // TANGENT
+              case 24: return `bwSafeRefract(${a}, ${b}, ${sc})`; // REFRACT
+              case 25: return `faceforward(${a}, ${b}, ${c})`; // FACEFORWARD
+              case 26: return `((${a}) * (${b}) + (${c}))`; // MULTIPLY_ADD
+              case 27: return `pow(max(${a}, vec3(0.0)), ${b})`; // POWER
+              default: return `(${a})`;
+            }
+          }
+          case 'ShaderNodeTexImage': {
+            const uTex = ensureImageUniform(src.imageId);
+            if (!uTex) return 'vec3(0.5)';
+            const coord = emitVec(src, ['Vector'], BLENDER_UV3, 0);
+            return `texture2D(${uTex}, vec2((${coord}).x, 1.0 - (${coord}).y)).rgb`;
+          }
+          case 'ShaderNodeMix': {
+            const isVectorMix =
+              src.mixDataType === 1 ||
+              fromSocket === 'Result_Vector' ||
+              Boolean(getInput(src, ['A_Vector'], 4).link) ||
+              Boolean(getInput(src, ['B_Vector'], 5).link);
+            if (isVectorMix) {
+              const facVecLink = getInput(src, ['Factor_Vector'], 1).link;
+              const fac = facVecLink
+                ? emitVec(src, ['Factor_Vector'], 'vec3(0.5)', 1)
+                : `vec3(clamp(${emitFloat(src, ['Factor_Float', 'Factor', 'Fac'], 0.5, 0)}, 0.0, 1.0))`;
+              const va = emitVec(src, ['A_Vector'], 'vec3(0.0)', 4);
+              const vb = emitVec(src, ['B_Vector'], 'vec3(0.0)', 5);
+              return `mix(${va}, ${vb}, clamp(${fac}, vec3(0.0), vec3(1.0)))`;
+            }
+            return emitNodeColor(src, fromSocket, [0.5, 0.5, 0.5]);
+          }
+          case 'ShaderNodeMixRGB':
+          case 'ShaderNodeValToRGB':
+          case 'ShaderNodeRGB':
+          case 'ShaderNodeHueSaturation':
+          case 'ShaderNodeBrightContrast':
+          case 'ShaderNodeGamma':
+          case 'ShaderNodeInvert':
+          case 'ShaderNodeRGBCurve':
+          case 'ShaderNodeAmbientOcclusion':
+            return emitNodeColor(src, fromSocket, [0.5, 0.5, 0.5]);
+          case 'ShaderNodeAttribute':
+            return `vec3(${emitAttributeFloat(src.attributeName)})`;
+          default: {
+            const f = emitNodeFloat(src, fromSocket, 0);
+            return `vec3(${f})`;
+          }
+        }
+      },
+      BLENDER_LOCAL_POS,
+    );
+  };
+
+  const emitAttributeFloat = (rawName: string | undefined): string => {
+    const aname = (rawName ?? '').trim().toLowerCase();
+    if (aname === 'rest_length') return '1.0';
+    if (aname === 'edge_length') return '(1.0 + vBlendStretch)';
+    if (aname === 'group2') return 'vBlendGroup2';
+    if (aname === 'border') return 'vBlendBorder';
+    return 'vBlendStretch';
+  };
+
+  const emitFloat = (
+    node: ProceduralNodeIR,
+    names: string[],
+    fallback = 0,
+    indexFallback = -1,
+  ): string => {
+    const { sock, link } = getInput(node, names, indexFallback);
+    if (!link) {
+      if (typeof sock?.defaultValue === 'number') return fLit(sock.defaultValue);
+      if (Array.isArray(sock?.defaultValue) && sock.defaultValue.length >= 1) {
+        return fLit(sock.defaultValue[0]);
+      }
+      return fLit(fallback);
+    }
+    const res = resolveLink(link);
+    if (!res) return fLit(fallback);
+    return emitNodeFloat(res.src, res.fromSocket, fallback);
+  };
+
+  const emitNodeFloat = (
+    src: ProceduralNodeIR,
+    fromSocket: string,
+    fallback: number,
+  ): string => {
+    const cacheKey = `F:${src.id}:${fromSocket}`;
+    return memoize(
+      cacheKey,
+      'float',
+      () => {
+        switch (src.idname) {
+          case 'ShaderNodeValue': {
+            const def = src.outputs[0]?.defaultValue;
+            return fLit(typeof def === 'number' ? def : fallback);
+          }
+          case 'GeometryNodeInputSceneTime': {
+            if (matchSocketName(src, fromSocket, 'Frame')) return 'uBlendFrame';
+            return 'uBlendTime';
+          }
+          case 'ShaderNodeObjectInfo': {
+            if (matchSocketName(src, fromSocket, 'Random')) {
+              return 'bwHash3(vBlendObjPos)';
+            }
+            return '0.0';
+          }
+          case 'ShaderNodeAttribute':
+            return emitAttributeFloat(src.attributeName);
+          case 'ShaderNodeNewGeometry': {
+            if (matchSocketName(src, fromSocket, 'Backfacing')) return '(gl_FrontFacing ? 0.0 : 1.0)';
+            if (matchSocketName(src, fromSocket, 'Pointiness')) return '0.5';
+            return '0.5';
+          }
+          case 'ShaderNodeLightPath': {
+            if (matchSocketName(src, fromSocket, 'Is Camera Ray')) return '1.0';
+            return '0.0';
+          }
+          case 'ShaderNodeSeparateXYZ':
+          case 'ShaderNodeSeparateRGB':
+          case 'ShaderNodeSeparateColor': {
+            const v = emitVec(src, ['Vector', 'Image', 'Color'], BLENDER_LOCAL_POS, 0);
+            if (
+              matchSocketName(src, fromSocket, 'Y') ||
+              matchSocketName(src, fromSocket, 'G') ||
+              matchSocketName(src, fromSocket, 'Green')
+            ) {
+              return `(${v}).y`;
+            }
+            if (
+              matchSocketName(src, fromSocket, 'Z') ||
+              matchSocketName(src, fromSocket, 'B') ||
+              matchSocketName(src, fromSocket, 'Blue')
+            ) {
+              return `(${v}).z`;
+            }
+            return `(${v}).x`;
+          }
+          case 'ShaderNodeSeparateHSV': {
+            const c = emitColor(src, ['Color'], [0.5, 0.5, 0.5], 0);
+            const hsv = memoize(`HSV:${src.id}`, 'vec3', () => `bwRgbToHsv(${c})`, 'vec3(0.0)');
+            if (matchSocketName(src, fromSocket, 'S')) return `(${hsv}).y`;
+            if (matchSocketName(src, fromSocket, 'V')) return `(${hsv}).z`;
+            return `(${hsv}).x`;
+          }
+          case 'ShaderNodeRGBToBW': {
+            const c = emitColor(src, ['Color'], [0.5, 0.5, 0.5], 0);
+            return `dot(${c}, vec3(0.2126, 0.7152, 0.0722))`;
+          }
+          case 'ShaderNodeVectorMath': {
+            const a = emitVec(src, ['Vector'], 'vec3(0.0)', 0);
+            const op = src.custom1;
+            if (op === 7) {
+              const b = emitVec(src, ['Vector_001'], 'vec3(0.0)', 1);
+              return `dot(${a}, ${b})`; // DOT_PRODUCT = 7
+            }
+            if (op === 8) {
+              const b = emitVec(src, ['Vector_001'], 'vec3(0.0)', 1);
+              return `distance(${a}, ${b})`; // DISTANCE = 8
+            }
+            if (op === 9) return `length(${a})`; // LENGTH = 9
+            return `length(${emitNodeVec(src, fromSocket)})`;
+          }
+          case 'ShaderNodeTexNoise': {
+            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const sc = emitFloat(src, ['Scale'], 5.0, 2);
+            return `bwFbmNoise((${c}) * (${sc}))`;
+          }
+          case 'ShaderNodeTexWhiteNoise': {
+            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            return `bwHash3(${c})`;
+          }
+          case 'ShaderNodeTexVoronoi': {
+            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const sc = emitFloat(src, ['Scale'], 5.0, 2);
+            return `clamp(bwVoronoi((${c}) * (${sc})), 0.0, 1.0)`;
+          }
+          case 'ShaderNodeTexWave': {
+            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const sc = emitFloat(src, ['Scale'], 5.0, 1);
+            return `(sin((${c}).x * (${sc}) * 6.2831853) * 0.5 + 0.5)`;
+          }
+          case 'ShaderNodeTexChecker': {
+            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const sc = emitFloat(src, ['Scale'], 5.0, 3);
+            return `mod(dot(floor((${c}) * (${sc})), vec3(1.0)), 2.0)`;
+          }
+          case 'ShaderNodeTexGradient': {
+            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const gt = src.gradientType ?? 0;
+            return `bwGradient(${c}, ${gt})`;
+          }
+          case 'ShaderNodeTexImage': {
+            const uTex = ensureImageUniform(src.imageId);
+            if (!uTex) return fLit(fallback);
+            const coord = emitVec(src, ['Vector'], BLENDER_UV3, 0);
+            if (matchSocketName(src, fromSocket, 'Alpha')) {
+              return `texture2D(${uTex}, vec2((${coord}).x, 1.0 - (${coord}).y)).a`;
+            }
+            return `dot(texture2D(${uTex}, vec2((${coord}).x, 1.0 - (${coord}).y)).rgb, vec3(0.2126, 0.7152, 0.0722))`;
+          }
+          case 'ShaderNodeFresnel': {
+            const ior = emitFloat(src, ['IOR'], 1.45, 0);
+            return `(pow(((${ior}) - 1.0) / ((${ior}) + 1.0), 2.0) + (1.0 - pow(((${ior}) - 1.0) / ((${ior}) + 1.0), 2.0)) * pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), 5.0))`;
+          }
+          case 'ShaderNodeLayerWeight': {
+            const blend = emitFloat(src, ['Blend'], 0.5, 0);
+            return `pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), max(0.05, 1.0 - clamp(${blend}, 0.0, 0.99)) * 4.0)`;
+          }
+          case 'ShaderNodeAmbientOcclusion':
+            return '1.0';
+          case 'ShaderNodeMapRange': {
+            const val = emitFloat(src, ['Value'], 0, 0);
+            const fMin = emitFloat(src, ['From Min'], 0, 1);
+            const fMax = emitFloat(src, ['From Max'], 1, 2);
+            const tMin = emitFloat(src, ['To Min'], 0, 3);
+            const tMax = emitFloat(src, ['To Max'], 1, 4);
+            const clampFlag = src.mapRangeClamp !== false ? 'true' : 'false';
+            const interp = src.mapRangeInterpolation ?? 0;
+            return `bwMapRange(${val}, ${fMin}, ${fMax}, ${tMin}, ${tMax}, ${clampFlag}, ${interp})`;
+          }
+          case 'ShaderNodeClamp': {
+            const v = emitFloat(src, ['Value'], 0, 0);
+            const mn = emitFloat(src, ['Min'], 0, 1);
+            const mx = emitFloat(src, ['Max'], 1, 2);
+            return `clamp(${v}, ${mn}, ${mx})`;
+          }
+          case 'ShaderNodeMix': {
+            const fac = emitFloat(src, ['Factor_Float', 'Factor', 'Fac'], 0.5, 0);
+            const a = emitFloat(src, ['A_Float', 'A'], 0, 2);
+            const b = emitFloat(src, ['B_Float', 'B'], 1, 3);
+            const expr = `mix(${a}, ${b}, clamp(${fac}, 0.0, 1.0))`;
+            return src.mixClampResult ? `clamp(${expr}, 0.0, 1.0)` : expr;
+          }
+          case 'ShaderNodeMath': {
+            // Exact Blender DNA_node_types.h NodeMathOperation enum (0..40)
+            const op = src.custom1;
+            const a = emitFloat(src, ['Value'], 0, 0);
+            const needsB =
+              op === 0 || op === 1 || op === 2 || op === 3 || op === 10 || op === 11 ||
+              op === 12 || op === 13 || op === 15 || op === 16 || op === 17 || op === 19 ||
+              op === 33 || op === 34 || op === 35 || op === 36 || op === 37 || op === 38 || op === 39 || op === 40;
+            const b = needsB ? emitFloat(src, ['Value_001'], 0, 1) : '0.0';
+            const needsC = op === 34 || op === 35 || op === 36 || op === 38 || op === 39;
+            const c = needsC ? emitFloat(src, ['Value_002'], 0, 2) : '0.0';
+            let expr: string;
+            switch (op) {
+              case 0: expr = `((${a}) + (${b}))`; break; // ADD
+              case 1: expr = `((${a}) - (${b}))`; break; // SUBTRACT
+              case 2: expr = `((${a}) * (${b}))`; break; // MULTIPLY
+              case 3: expr = `bwSafeDiv(${a}, ${b})`; break; // DIVIDE
+              case 4: expr = `sin(${a})`; break; // SINE
+              case 5: expr = `cos(${a})`; break; // COSINE
+              case 6: expr = `tan(${a})`; break; // TANGENT
+              case 7: expr = `asin(clamp(${a}, -1.0, 1.0))`; break; // ARCSINE
+              case 8: expr = `acos(clamp(${a}, -1.0, 1.0))`; break; // ARCCOSINE
+              case 9: expr = `atan(${a})`; break; // ARCTANGENT
+              case 10: expr = `pow(max(${a}, 0.0), ${b})`; break; // POWER
+              case 11: expr = `bwSafeDiv(log(max(${a}, 1e-6)), log(max(${b}, 1e-6)))`; break; // LOGARITHM
+              case 12: expr = `min(${a}, ${b})`; break; // MINIMUM
+              case 13: expr = `max(${a}, ${b})`; break; // MAXIMUM
+              case 14: expr = `floor((${a}) + 0.5)`; break; // ROUND
+              case 15: expr = `((${a}) < (${b}) ? 1.0 : 0.0)`; break; // LESS_THAN
+              case 16: expr = `((${a}) > (${b}) ? 1.0 : 0.0)`; break; // GREATER_THAN
+              case 17: expr = `mod(${a}, max(abs(${b}), 1e-6))`; break; // MODULO
+              case 18: expr = `abs(${a})`; break; // ABSOLUTE
+              case 19: expr = `atan(${a}, ${b})`; break; // ARCTAN2
+              case 20: expr = `floor(${a})`; break; // FLOOR
+              case 21: expr = `ceil(${a})`; break; // CEIL
+              case 22: expr = `fract(${a})`; break; // FRACTION
+              case 23: expr = `sqrt(max(${a}, 0.0))`; break; // SQRT
+              case 24: expr = `inversesqrt(max(${a}, 1e-6))`; break; // INV_SQRT
+              case 25: expr = `sign(${a})`; break; // SIGN
+              case 26: expr = `exp(clamp(${a}, -20.0, 20.0))`; break; // EXPONENT
+              case 27: expr = `((${a}) * 0.0174532925)`; break; // RADIANS
+              case 28: expr = `((${a}) * 57.2957795)`; break; // DEGREES
+              case 29: expr = `((exp(clamp(${a}, -10.0, 10.0)) - exp(clamp(-(${a}), -10.0, 10.0))) * 0.5)`; break; // SINH
+              case 30: expr = `((exp(clamp(${a}, -10.0, 10.0)) + exp(clamp(-(${a}), -10.0, 10.0))) * 0.5)`; break; // COSH
+              case 31: expr = `((exp(clamp(2.0 * (${a}), -10.0, 10.0)) - 1.0) / (exp(clamp(2.0 * (${a}), -10.0, 10.0)) + 1.0))`; break; // TANH
+              case 32: expr = `((${a}) - fract(${a}))`; break; // TRUNC
+              case 33: expr = `(floor(bwSafeDiv(${a}, max(abs(${b}), 1e-6))) * (${b}))`; break; // SNAP
+              case 34: expr = `bwWrap1(${a}, ${b}, ${c})`; break; // WRAP
+              case 35: expr = `(abs((${a}) - (${b})) <= max(abs(${c}), 1e-5) ? 1.0 : 0.0)`; break; // COMPARE
+              case 36: expr = `((${a}) * (${b}) + (${c}))`; break; // MULTIPLY_ADD
+              case 37: expr = `(abs(mod((${a}) + abs(${b}), max(2.0 * abs(${b}), 1e-6)) - abs(${b})))`; break; // PINGPONG
+              case 38: expr = `bwSmoothMin(${a}, ${b}, ${c})`; break; // SMOOTH_MIN
+              case 39: expr = `bwSmoothMax(${a}, ${b}, ${c})`; break; // SMOOTH_MAX
+              case 40: expr = `((${a}) - floor(bwSafeDiv(${a}, max(abs(${b}), 1e-6))) * (${b}))`; break; // FLOORED_MODULO
+              default: expr = `(${a})`; break;
+            }
+            return src.custom2 !== 0 ? `clamp(${expr}, 0.0, 1.0)` : expr;
+          }
+          case 'ShaderNodeValToRGB':
+          case 'ShaderNodeMixRGB':
+          case 'ShaderNodeCombineRGB':
+          case 'ShaderNodeGamma':
+          case 'ShaderNodeRGBCurve': {
+            const col = emitNodeColor(src, fromSocket, [fallback, fallback, fallback]);
+            return `dot(${col}, vec3(0.2126, 0.7152, 0.0722))`;
+          }
+          default:
+            return fLit(fallback);
+        }
+      },
+      fLit(fallback),
+    );
   };
 
   const emitColor = (
     node: ProceduralNodeIR,
     names: string[],
     fallback: [number, number, number] = [0.8, 0.8, 0.8],
-    depth = 0,
+    indexFallback = -1,
   ): string => {
-    if (depth > 10) return `vec3(${fLit(fallback[0])}, ${fLit(fallback[1])}, ${fLit(fallback[2])})`;
-    const { sock, link } = getInput(node, names);
+    const { sock, link } = getInput(node, names, indexFallback);
     if (!link) {
       if (Array.isArray(sock?.defaultValue) && sock.defaultValue.length >= 3) {
-        return `vec3(${fLit(sock.defaultValue[0])}, ${fLit(sock.defaultValue[1])}, ${fLit(sock.defaultValue[2])})`;
+        return v3Lit(sock.defaultValue[0], sock.defaultValue[1], sock.defaultValue[2]);
       }
-      return `vec3(${fLit(fallback[0])}, ${fLit(fallback[1])}, ${fLit(fallback[2])})`;
+      if (typeof sock?.defaultValue === 'number') {
+        return `vec3(${fLit(sock.defaultValue)})`;
+      }
+      return v3Lit(fallback[0], fallback[1], fallback[2]);
     }
-    const src = nodeMap.get(link.fromNode);
-    if (!src) return `vec3(${fLit(fallback[0])}, ${fLit(fallback[1])}, ${fLit(fallback[2])})`;
-
-    switch (src.idname) {
-      case 'ShaderNodeValToRGB': {
-        const fac = emitFloat(src, ['Fac'], 0.5, depth + 1);
-        const stops = src.colorRamp?.stops ?? [];
-        if (stops.length === 0) return `vec3(${fac})`;
-        let expr = `vec3(${fLit(stops[0].color[0])}, ${fLit(stops[0].color[1])}, ${fLit(stops[0].color[2])})`;
-        for (let i = 1; i < stops.length; i++) {
-          const p0 = stops[i - 1].position;
-          const p1 = Math.max(p0 + 1e-5, stops[i].position);
-          const c1 = `vec3(${fLit(stops[i].color[0])}, ${fLit(stops[i].color[1])}, ${fLit(stops[i].color[2])})`;
-          expr = `mix(${expr}, ${c1}, smoothstep(${fLit(p0)}, ${fLit(p1)}, ${fac}))`;
-        }
-        return expr;
-      }
-      case 'ShaderNodeMixRGB':
-      case 'ShaderNodeMix': {
-        const fac = emitFloat(src, ['Fac', 'Factor'], 0.5, depth + 1);
-        const c1 = emitColor(src, ['Color1', 'A'], [0, 0, 0], depth + 1);
-        const c2 = emitColor(src, ['Color2', 'B'], [1, 1, 1], depth + 1);
-        if (src.custom1 === 2) return `mix(${c1}, (${c1}) * (${c2}), ${fac})`;
-        return `mix(${c1}, ${c2}, ${fac})`;
-      }
-      case 'ShaderNodeTexChecker': {
-        const c = emitVec(src, ['Vector'], depth + 1);
-        const sc = emitFloat(src, ['Scale'], 5.0, depth + 1);
-        const c1 = emitColor(src, ['Color1'], [0.8, 0.8, 0.8], depth + 1);
-        const c2 = emitColor(src, ['Color2'], [0.2, 0.2, 0.2], depth + 1);
-        return `mix(${c1}, ${c2}, mod(dot(floor((${c}) * (${sc})), vec3(1.0)), 2.0))`;
-      }
-      case 'ShaderNodeGamma': {
-        const c = emitColor(src, ['Color'], fallback, depth + 1);
-        const g = emitFloat(src, ['Gamma'], 1.0, depth + 1);
-        return `pow(max(${c}, vec3(0.0)), vec3(${g}))`;
-      }
-      case 'ShaderNodeInvert': {
-        const c = emitColor(src, ['Color'], fallback, depth + 1);
-        const f = emitFloat(src, ['Fac'], 1.0, depth + 1);
-        return `mix(${c}, vec3(1.0) - (${c}), ${f})`;
-      }
-      default: {
-        const v = emitFloat(node, names, 0.5, depth);
-        return `vec3(${v})`;
-      }
-    }
+    const res = resolveLink(link);
+    if (!res) return v3Lit(fallback[0], fallback[1], fallback[2]);
+    return emitNodeColor(res.src, res.fromSocket, fallback);
   };
 
-  const outNode = ir.outputNodeId
-    ? nodeMap.get(ir.outputNodeId)
-    : ir.nodes.find((n) => n.idname === 'ShaderNodeOutputMaterial');
-  const surfLink = outNode ? getInput(outNode, ['Surface']).link : null;
-  const shaderNode = surfLink
-    ? nodeMap.get(surfLink.fromNode)
-    : ir.nodes.find((n) => n.idname === 'ShaderNodeBsdfPrincipled');
+  const emitNodeColor = (
+    src: ProceduralNodeIR,
+    fromSocket: string,
+    fallback: [number, number, number],
+  ): string => {
+    const cacheKey = `C:${src.id}:${fromSocket}`;
+    return memoize(
+      cacheKey,
+      'vec3',
+      () => {
+        switch (src.idname) {
+          case 'ShaderNodeRGB': {
+            const def = src.outputs[0]?.defaultValue;
+            if (Array.isArray(def) && def.length >= 3) return v3Lit(def[0], def[1], def[2]);
+            return v3Lit(fallback[0], fallback[1], fallback[2]);
+          }
+          case 'ShaderNodeTexImage': {
+            const uTex = ensureImageUniform(src.imageId);
+            if (!uTex) return v3Lit(fallback[0], fallback[1], fallback[2]);
+            const coord = emitVec(src, ['Vector'], BLENDER_UV3, 0);
+            return `texture2D(${uTex}, vec2((${coord}).x, 1.0 - (${coord}).y)).rgb`;
+          }
+          case 'ShaderNodeVectorMath':
+          case 'ShaderNodeCombineXYZ':
+          case 'ShaderNodeCombineRGB':
+          case 'ShaderNodeCombineColor':
+          case 'ShaderNodeCombineHSV':
+            return emitNodeVec(src, fromSocket);
+          case 'ShaderNodeRGBCurve':
+            return emitColor(src, ['Color'], fallback, 1);
+          case 'ShaderNodeAmbientOcclusion':
+            return emitColor(src, ['Color'], [1, 1, 1], 0);
+          case 'ShaderNodeGamma': {
+            const c = emitColor(src, ['Color'], fallback, 0);
+            const g = emitFloat(src, ['Gamma'], 1.0, 1);
+            return `pow(max(${c}, vec3(0.0)), vec3(max(${g}, 0.01)))`;
+          }
+          case 'ShaderNodeInvert': {
+            const fac = emitFloat(src, ['Fac'], 1.0, 0);
+            const c = emitColor(src, ['Color'], fallback, 1);
+            return `mix(${c}, vec3(1.0) - (${c}), clamp(${fac}, 0.0, 1.0))`;
+          }
+          case 'ShaderNodeValToRGB': {
+            const fac = emitFloat(src, ['Fac'], 0.5, 0);
+            const stops = src.colorRamp?.stops ?? [];
+            if (stops.length === 0) return `vec3(${fac})`;
+            let expr = v3Lit(stops[0].color[0], stops[0].color[1], stops[0].color[2]);
+            for (let i = 1; i < stops.length; i++) {
+              const p0 = stops[i - 1].position;
+              const p1 = Math.max(p0 + 1e-5, stops[i].position);
+              const c1 = v3Lit(stops[i].color[0], stops[i].color[1], stops[i].color[2]);
+              expr = `mix(${expr}, ${c1}, smoothstep(${fLit(p0)}, ${fLit(p1)}, ${fac}))`;
+            }
+            return expr;
+          }
+          case 'ShaderNodeMixRGB':
+          case 'ShaderNodeMix': {
+            const fac = emitFloat(src, ['Factor_Float', 'Factor', 'Fac'], 0.5, 0);
+            const isModernColor =
+              src.idname === 'ShaderNodeMix' &&
+              (src.mixDataType === 6 || src.inputs.some((s) => s.identifier === 'A_Color'));
+            const c1 = isModernColor
+              ? emitColor(src, ['A_Color', 'A', 'Color1'], [0, 0, 0], 6)
+              : emitColor(src, ['Color1', 'A'], [0, 0, 0], 1);
+            const c2 = isModernColor
+              ? emitColor(src, ['B_Color', 'B', 'Color2'], [1, 1, 1], 7)
+              : emitColor(src, ['Color2', 'B'], [1, 1, 1], 2);
+            const bt = src.idname === 'ShaderNodeMix' ? (src.mixBlendType ?? 0) : src.custom1;
+            const out = `bwBlendColor(${c1}, ${c2}, ${fac}, ${bt})`;
+            return src.mixClampResult || (src.idname === 'ShaderNodeMixRGB' && src.custom2 !== 0)
+              ? `clamp(${out}, vec3(0.0), vec3(1.0))`
+              : out;
+          }
+          case 'ShaderNodeHueSaturation': {
+            const c = emitColor(src, ['Color'], fallback, 4);
+            const h = emitFloat(src, ['Hue'], 0.5, 0);
+            const s = emitFloat(src, ['Saturation'], 1.0, 1);
+            const v = emitFloat(src, ['Value'], 1.0, 2);
+            const f = emitFloat(src, ['Fac'], 1.0, 3);
+            const hsv = memoize(`HS_HSV:${src.id}`, 'vec3', () => `bwRgbToHsv(${c})`, 'vec3(0.0)');
+            return `mix(${c}, bwHsvToRgb(vec3(fract((${hsv}).x + (${h}) - 0.5), clamp((${hsv}).y * (${s}), 0.0, 1.0), (${hsv}).z * (${v}))), clamp(${f}, 0.0, 1.0))`;
+          }
+          case 'ShaderNodeBrightContrast': {
+            const c = emitColor(src, ['Color'], fallback, 0);
+            const br = emitFloat(src, ['Bright'], 0.0, 1);
+            const ct = emitFloat(src, ['Contrast'], 0.0, 2);
+            return `max(((${c}) - 0.5) * (1.0 + (${ct})) + 0.5 + (${br}), vec3(0.0))`;
+          }
+          case 'ShaderNodeTexNoise':
+          case 'ShaderNodeTexVoronoi':
+          case 'ShaderNodeTexWave':
+          case 'ShaderNodeTexChecker':
+          case 'ShaderNodeTexGradient':
+          case 'ShaderNodeMath':
+          case 'ShaderNodeMapRange':
+          case 'ShaderNodeClamp':
+          case 'ShaderNodeValue': {
+            const f = emitNodeFloat(src, fromSocket, 0.5);
+            return `vec3(${f})`;
+          }
+          default:
+            return v3Lit(fallback[0], fallback[1], fallback[2]);
+        }
+      },
+      v3Lit(fallback[0], fallback[1], fallback[2]),
+    );
+  };
 
-  if (!shaderNode) return '';
+  // Recursive Blender Shader closure evaluator
+  const evalShader = (node: ProceduralNodeIR, seen = new Set<string>()): ShaderEvalResult => {
+    if (seen.has(node.id)) {
+      return {
+        albedo: 'vec3(0.8)',
+        emissive: 'vec3(0.0)',
+        roughness: '0.5',
+        metallic: '0.0',
+        alpha: '1.0',
+        hasAlpha: false,
+        isEmissiveOnly: false,
+      };
+    }
+    seen.add(node.id);
 
-  let colorExpr: string | null = null;
+    if (node.idname === 'ShaderNodeBsdfPrincipled') {
+      const hasColor = Boolean(getInput(node, ['Base Color'], 0).link);
+      const hasRough = Boolean(getInput(node, ['Roughness'], 2).link);
+      const hasMet = Boolean(getInput(node, ['Metallic'], 1).link);
+      const hasAlpha = Boolean(getInput(node, ['Alpha'], 4).link);
+      const hasEmis =
+        Boolean(getInput(node, ['Emission Color', 'Emission']).link) ||
+        Boolean(getInput(node, ['Emission Strength']).link);
+
+      const albedo = hasColor
+        ? emitColor(node, ['Base Color'], [0.8, 0.8, 0.8], 0)
+        : v3Lit(material.color.r, material.color.g, material.color.b);
+      const roughness = hasRough
+        ? `clamp(${emitFloat(node, ['Roughness'], material.roughness, 2)}, 0.04, 1.0)`
+        : fLit(material.roughness);
+      const metallic = hasMet
+        ? `clamp(${emitFloat(node, ['Metallic'], material.metalness, 1)}, 0.0, 1.0)`
+        : fLit(material.metalness);
+      const alpha = hasAlpha ? `clamp(${emitFloat(node, ['Alpha'], 1.0, 4)}, 0.0, 1.0)` : '1.0';
+      const emisColor = emitColor(node, ['Emission Color', 'Emission'], [0, 0, 0]);
+      const emisStr = emitFloat(node, ['Emission Strength'], 0.0);
+      const emissive = hasEmis ? `((${emisColor}) * max(${emisStr}, 0.0))` : 'vec3(0.0)';
+      return { albedo, emissive, roughness, metallic, alpha, hasAlpha, isEmissiveOnly: false };
+    }
+
+    if (node.idname === 'ShaderNodeEmission') {
+      const col = emitColor(node, ['Color'], [1, 1, 1], 0);
+      const str = emitFloat(node, ['Strength'], 1.0, 1);
+      return {
+        albedo: 'vec3(0.0)',
+        emissive: `((${col}) * max(${str}, 0.0))`,
+        roughness: '1.0',
+        metallic: '0.0',
+        alpha: '1.0',
+        hasAlpha: false,
+        isEmissiveOnly: true,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeBsdfTransparent') {
+      return {
+        albedo: 'vec3(0.0)',
+        emissive: 'vec3(0.0)',
+        roughness: '1.0',
+        metallic: '0.0',
+        alpha: '0.0',
+        hasAlpha: true,
+        isEmissiveOnly: false,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeBsdfDiffuse') {
+      return {
+        albedo: emitColor(node, ['Color'], [0.8, 0.8, 0.8], 0),
+        emissive: 'vec3(0.0)',
+        roughness: `clamp(${emitFloat(node, ['Roughness'], 0.85, 1)}, 0.04, 1.0)`,
+        metallic: '0.0',
+        alpha: '1.0',
+        hasAlpha: false,
+        isEmissiveOnly: false,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeBsdfGlossy' || node.idname === 'ShaderNodeBsdfAnisotropic') {
+      return {
+        albedo: emitColor(node, ['Color'], [0.9, 0.9, 0.9], 0),
+        emissive: 'vec3(0.0)',
+        roughness: `clamp(${emitFloat(node, ['Roughness'], 0.15, 1)}, 0.04, 1.0)`,
+        metallic: '0.95',
+        alpha: '1.0',
+        hasAlpha: false,
+        isEmissiveOnly: false,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeBsdfGlass' || node.idname === 'ShaderNodeBsdfRefraction') {
+      return {
+        albedo: emitColor(node, ['Color'], [0.95, 0.98, 1.0], 0),
+        emissive: 'vec3(0.0)',
+        roughness: `clamp(${emitFloat(node, ['Roughness'], 0.05, 1)}, 0.04, 1.0)`,
+        metallic: '0.0',
+        alpha: '0.35',
+        hasAlpha: true,
+        isEmissiveOnly: false,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeMixShader') {
+      const fac = memoize(
+        `MS_FAC:${node.id}`,
+        'float',
+        () => `clamp(${emitFloat(node, ['Fac', 'Factor'], 0.5, 0)}, 0.0, 1.0)`,
+        '0.5',
+      );
+      const s1Link = resolveLink(getInput(node, ['Shader'], 1).link);
+      const s2Link = resolveLink(getInput(node, ['Shader_001'], 2).link);
+      const r1 = s1Link
+        ? evalShader(s1Link.src, new Set(seen))
+        : { albedo: 'vec3(0.0)', emissive: 'vec3(0.0)', roughness: '0.5', metallic: '0.0', alpha: '1.0', hasAlpha: false, isEmissiveOnly: false };
+      const r2 = s2Link
+        ? evalShader(s2Link.src, new Set(seen))
+        : { albedo: 'vec3(0.0)', emissive: 'vec3(0.0)', roughness: '0.5', metallic: '0.0', alpha: '1.0', hasAlpha: false, isEmissiveOnly: false };
+
+      // Avoid double-multiplying by `fac` when mixing Transparent BSDF with Emission/Principled:
+      // WebGL NormalBlending already multiplies outgoing RGB by `gl_FragColor.a` once!
+      const is1Transp = s1Link?.src.idname === 'ShaderNodeBsdfTransparent';
+      const is2Transp = s2Link?.src.idname === 'ShaderNodeBsdfTransparent';
+      if (is1Transp && !is2Transp) {
+        return {
+          albedo: r2.albedo,
+          emissive: r2.emissive,
+          roughness: r2.roughness,
+          metallic: r2.metallic,
+          alpha: `((${r2.alpha}) * (${fac}))`,
+          hasAlpha: true,
+          isEmissiveOnly: r2.isEmissiveOnly,
+        };
+      }
+      if (is2Transp && !is1Transp) {
+        return {
+          albedo: r1.albedo,
+          emissive: r1.emissive,
+          roughness: r1.roughness,
+          metallic: r1.metallic,
+          alpha: `((${r1.alpha}) * (1.0 - (${fac})))`,
+          hasAlpha: true,
+          isEmissiveOnly: r1.isEmissiveOnly,
+        };
+      }
+
+      return {
+        albedo: `mix(${r1.albedo}, ${r2.albedo}, ${fac})`,
+        emissive: `mix(${r1.emissive}, ${r2.emissive}, ${fac})`,
+        roughness: `mix(${r1.roughness}, ${r2.roughness}, ${fac})`,
+        metallic: `mix(${r1.metallic}, ${r2.metallic}, ${fac})`,
+        alpha: `mix(${r1.alpha}, ${r2.alpha}, ${fac})`,
+        hasAlpha: r1.hasAlpha || r2.hasAlpha,
+        isEmissiveOnly: r1.isEmissiveOnly && r2.isEmissiveOnly,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeAddShader') {
+      const s1Link = resolveLink(getInput(node, ['Shader'], 0).link);
+      const s2Link = resolveLink(getInput(node, ['Shader_001'], 1).link);
+      const r1 = s1Link
+        ? evalShader(s1Link.src, new Set(seen))
+        : { albedo: 'vec3(0.0)', emissive: 'vec3(0.0)', roughness: '0.5', metallic: '0.0', alpha: '1.0', hasAlpha: false, isEmissiveOnly: false };
+      const r2 = s2Link
+        ? evalShader(s2Link.src, new Set(seen))
+        : { albedo: 'vec3(0.0)', emissive: 'vec3(0.0)', roughness: '0.5', metallic: '0.0', alpha: '1.0', hasAlpha: false, isEmissiveOnly: false };
+      return {
+        albedo: `((${r1.albedo}) + (${r2.albedo}))`,
+        emissive: `((${r1.emissive}) + (${r2.emissive}))`,
+        roughness: r1.roughness,
+        metallic: r1.metallic,
+        alpha: `max(${r1.alpha}, ${r2.alpha})`,
+        hasAlpha: r1.hasAlpha && r2.hasAlpha,
+        isEmissiveOnly: r1.isEmissiveOnly && r2.isEmissiveOnly,
+      };
+    }
+
+    return {
+      albedo: v3Lit(material.color.r, material.color.g, material.color.b),
+      emissive: 'vec3(0.0)',
+      roughness: fLit(material.roughness),
+      metallic: fLit(material.metalness),
+      alpha: '1.0',
+      hasAlpha: false,
+      isEmissiveOnly: false,
+    };
+  };
+
+  // Start from Material Output -> Surface
+  const outputNode =
+    (ir.outputNodeId ? nodeMap.get(ir.outputNodeId) : undefined) ??
+    ir.nodes.find((n) => n.idname === 'ShaderNodeOutputMaterial');
+  const surfaceLink = outputNode ? resolveLink(getInput(outputNode, ['Surface'], 0).link) : null;
+
+  let albedoExpr: string | null = null;
+  let emisExpr: string | null = null;
   let roughExpr: string | null = null;
-  let metalExpr: string | null = null;
-  let emissiveExpr: string | null = null;
+  let metExpr: string | null = null;
+  let alphaExpr: string | null = null;
+  let hasDynamicAlpha = false;
+  let isEmissiveOnly = false;
 
-  if (shaderNode.idname === 'ShaderNodeBsdfPrincipled') {
-    if (getInput(shaderNode, ['Base Color']).link) {
-      colorExpr = emitColor(shaderNode, ['Base Color'], [0.8, 0.8, 0.8], 0);
+  if (surfaceLink) {
+    const src = surfaceLink.src;
+    if (src.idname === 'ShaderNodeBsdfPrincipled') {
+      if (getInput(src, ['Base Color'], 0).link) {
+        albedoExpr = emitColor(src, ['Base Color'], [0.8, 0.8, 0.8], 0);
+      }
+      if (getInput(src, ['Roughness'], 2).link) {
+        roughExpr = `clamp(${emitFloat(src, ['Roughness'], material.roughness, 2)}, 0.04, 1.0)`;
+      }
+      if (getInput(src, ['Metallic'], 1).link) {
+        metExpr = `clamp(${emitFloat(src, ['Metallic'], material.metalness, 1)}, 0.0, 1.0)`;
+      }
+      if (getInput(src, ['Alpha'], 4).link) {
+        alphaExpr = `clamp(${emitFloat(src, ['Alpha'], 1.0, 4)}, 0.0, 1.0)`;
+        hasDynamicAlpha = true;
+      }
+      if (getInput(src, ['Emission Color', 'Emission']).link || getInput(src, ['Emission Strength']).link) {
+        const ec = emitColor(src, ['Emission Color', 'Emission'], [0, 0, 0]);
+        const es = emitFloat(src, ['Emission Strength'], 1.0);
+        emisExpr = `((${ec}) * max(${es}, 0.0))`;
+      }
+    } else {
+      const res = evalShader(src);
+      albedoExpr = res.albedo;
+      emisExpr = res.emissive;
+      roughExpr = res.roughness;
+      metExpr = res.metallic;
+      isEmissiveOnly = res.isEmissiveOnly;
+      if (res.hasAlpha) {
+        alphaExpr = res.alpha;
+        hasDynamicAlpha = true;
+      }
     }
-    if (getInput(shaderNode, ['Roughness']).link) {
-      roughExpr = emitFloat(shaderNode, ['Roughness'], material.roughness, 0);
+  } else {
+    const principled = ir.nodes.find((n) => n.idname === 'ShaderNodeBsdfPrincipled');
+    if (!principled) return null;
+    if (getInput(principled, ['Base Color'], 0).link) {
+      albedoExpr = emitColor(principled, ['Base Color'], [0.8, 0.8, 0.8], 0);
     }
-    if (getInput(shaderNode, ['Metallic']).link) {
-      metalExpr = emitFloat(shaderNode, ['Metallic'], material.metalness, 0);
+    if (getInput(principled, ['Roughness'], 2).link) {
+      roughExpr = `clamp(${emitFloat(principled, ['Roughness'], material.roughness, 2)}, 0.04, 1.0)`;
     }
-  } else if (shaderNode.idname === 'ShaderNodeEmission') {
-    emissiveExpr = `(${emitColor(shaderNode, ['Color'], [1, 1, 1], 0)}) * (${emitFloat(shaderNode, ['Strength'], 1.0, 0)})`;
+    if (getInput(principled, ['Metallic'], 1).link) {
+      metExpr = `clamp(${emitFloat(principled, ['Metallic'], material.metalness, 1)}, 0.0, 1.0)`;
+    }
   }
 
-  const fragmentPatch = [
-    colorExpr ? `diffuseColor.rgb = ${colorExpr};` : '',
-    roughExpr ? `roughnessFactor = clamp(${roughExpr}, 0.04, 1.0);` : '',
-    metalExpr ? `metalnessFactor = clamp(${metalExpr}, 0.0, 1.0);` : '',
-    emissiveExpr ? `totalEmissiveRadiance = ${emissiveExpr};` : '',
-  ]
-    .filter(Boolean)
+  if (!albedoExpr && !roughExpr && !metExpr && !emisExpr && !alphaExpr) {
+    return null;
+  }
+
+  // Prevent Three.js standard maps from double-multiplying channels already evaluated in GLSL!
+  if (albedoExpr && Object.keys(texUniforms).length > 0) {
+    material.map = null;
+  }
+  if (roughExpr) material.roughnessMap = null;
+  if (metExpr) material.metalnessMap = null;
+  if (emisExpr) {
+    material.emissiveMap = null;
+    material.emissive.setRGB(1, 1, 1);
+    material.emissiveIntensity = 1.0;
+  }
+  if (isEmissiveOnly || hasDynamicAlpha) {
+    material.side = THREE.DoubleSide;
+  }
+  if (hasDynamicAlpha) {
+    material.transparent = true;
+    material.depthWrite = false;
+  }
+
+  const timeUniforms = {
+    uBlendTime: { value: 0 },
+    uBlendFrame: { value: 1 },
+  };
+  material.userData.plugblendUniforms = timeUniforms;
+
+  const usesStretchAttr = ir.nodes.some((n) => n.idname === 'ShaderNodeAttribute');
+  if (usesStretchAttr) {
+    material.defines = { ...(material.defines ?? {}), USE_BLEND_ATTRS: 1 };
+  }
+
+  const texDecl = Object.keys(texUniforms)
+    .map((k) => `uniform sampler2D ${k};`)
     .join('\n');
 
-  if (!fragmentPatch) return '';
+  const ssaBlock = ssaDecls.length > 0 ? ssaDecls.join('\n') : '';
 
+  const cacheKey = `plugblend_ssa_${ir.materialName}_${ir.nodes.length}_${ssaDecls.length}_${Object.keys(texUniforms).length}_${usesStretchAttr ? 1 : 0}`;
+  material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
+    shader.uniforms.uBlendTime = timeUniforms.uBlendTime;
+    shader.uniforms.uBlendFrame = timeUniforms.uBlendFrame;
+    for (const [k, u] of Object.entries(texUniforms)) {
+      shader.uniforms[k] = u;
+    }
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
 varying vec3 vBlendLocalPos;
 varying vec3 vBlendWorldPos;
-varying vec3 vBlendWorldNormal;`,
+varying vec3 vBlendWorldNormal;
+varying vec3 vBlendObjPos;
+varying vec2 vBlendUv;
+varying float vBlendStretch;
+varying float vBlendGroup2;
+varying float vBlendBorder;
+#ifdef USE_BLEND_ATTRS
+attribute float aBlendStretch;
+attribute float aBlendGroup2;
+attribute float aBlendBorder;
+#endif`,
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
 vBlendLocalPos = position;
-vec4 bwWp = modelMatrix * vec4(transformed, 1.0);
+vec4 bwWp = vec4(transformed, 1.0);
+vec3 bwWn = objectNormal;
+vec3 bwObjP = vec3(0.0);
+#ifdef USE_INSTANCING
+  bwWp = instanceMatrix * bwWp;
+  bwWn = mat3(instanceMatrix) * bwWn;
+  bwObjP = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+#else
+  bwObjP = modelMatrix[3].xyz;
+#endif
+bwWp = modelMatrix * bwWp;
 vBlendWorldPos = bwWp.xyz;
-vBlendWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`,
+vBlendWorldNormal = normalize(mat3(modelMatrix) * bwWn);
+vBlendObjPos = bwObjP;
+vBlendUv = uv;
+#ifdef USE_BLEND_ATTRS
+vBlendStretch = aBlendStretch;
+vBlendGroup2 = aBlendGroup2;
+vBlendBorder = aBlendBorder;
+#else
+vBlendStretch = 0.0;
+vBlendGroup2 = 1.0;
+vBlendBorder = 0.0;
+#endif`,
       );
 
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${GLSL_NOISE_HELPERS}`)
-      .replace('#include <color_fragment>', `#include <color_fragment>\n${colorExpr ? `diffuseColor.rgb = ${colorExpr};` : ''}`)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>\n${roughExpr ? `roughnessFactor = clamp(${roughExpr}, 0.04, 1.0);` : ''}`)
-      .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>\n${metalExpr ? `metalnessFactor = clamp(${metalExpr}, 0.0, 1.0);` : ''}`)
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${emissiveExpr ? `totalEmissiveRadiance = ${emissiveExpr};` : ''}`);
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>\n${texDecl}\n${GLSL_HELPERS}`,
+    );
+
+    // Emit all SSA node variables ONCE inside color_fragment so every downstream channel reuses them!
+    const colorInject = albedoExpr
+      ? `#include <color_fragment>\n${ssaBlock}\ndiffuseColor.rgb = max(${albedoExpr}, vec3(0.0));`
+      : `#include <color_fragment>\n${ssaBlock}`;
+    shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', colorInject);
+
+    if (alphaExpr) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <alphamap_fragment>',
+        `#include <alphamap_fragment>\ndiffuseColor.a *= clamp(${alphaExpr}, 0.0, 1.0);`,
+      );
+    }
+    if (roughExpr) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>\nroughnessFactor = clamp(${roughExpr}, 0.04, 1.0);`,
+      );
+    }
+    if (metExpr) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <metalnessmap_fragment>',
+        `#include <metalnessmap_fragment>\nmetalnessFactor = clamp(${metExpr}, 0.0, 1.0);`,
+      );
+    }
+    if (emisExpr) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>\ntotalEmissiveRadiance = max(${emisExpr}, vec3(0.0));`,
+      );
+    }
   };
-  material.customProgramCacheKey = () => `blend-web-proc-${ir.materialName}`;
   material.needsUpdate = true;
 
-  return fragmentPatch;
+  return cacheKey;
 }

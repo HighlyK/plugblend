@@ -74,6 +74,13 @@
         <div class="header-right">
           <button id="btn-hud" class="btn active" title="Toggle Performance HUD (H)">HUD</button>
           <button id="btn-toggle-sidebar" class="btn active" title="Toggle Inspector (I)">Inspector</button>
+          <a class="btn btn-npm" href="https://www.npmjs.com/package/plugblend" target="_blank" rel="noreferrer" title="Install plugblend from npm">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M1 3h14v10H8V6H6v7H1V3z"/>
+            </svg>
+            <span>npm</span>
+            <span class="npm-ver">v1.0.1</span>
+          </a>
           <a class="btn btn-ghost" href="https://github.com/HighlyK/plugblend" target="_blank" rel="noreferrer">GitHub</a>
         </div>
       </header>
@@ -177,6 +184,22 @@
                   </div>
                 </div>
                 <div class="form-row">
+                  <label for="ctrl-lod">Geometry Scale (LOD)</label>
+                  <div class="range-inline">
+                    <input id="ctrl-lod" type="range" min="0.2" max="1" step="0.05" value="0.85" />
+                    <span id="val-lod" class="mono val-fixed">85%</span>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label for="ctrl-maxtex">Max Texture</label>
+                  <select id="ctrl-maxtex" class="select-compact">
+                    <option value="512">512 px</option>
+                    <option value="1024">1024 px</option>
+                    <option value="2048" selected>2048 px</option>
+                    <option value="4096">4096 px</option>
+                  </select>
+                </div>
+                <div class="form-row">
                   <label for="ctrl-shadow">Shadows</label>
                   <select id="ctrl-shadow" class="select-compact">
                     <option value="off">Off</option>
@@ -201,6 +224,14 @@
                   </select>
                 </div>
 
+                <label class="switch-row">
+                  <span>Frustum Streaming (<code>visible only</code>)</span>
+                  <input id="ctrl-frustum" type="checkbox" class="switch" checked />
+                </label>
+                <label class="switch-row">
+                  <span>Lazy GPU Hydration</span>
+                  <input id="ctrl-lazy" type="checkbox" class="switch" checked />
+                </label>
                 <label class="switch-row">
                   <span>Adaptive DPR (<code>autoScaleDPR</code>)</span>
                   <input id="ctrl-autodpr" type="checkbox" class="switch" checked />

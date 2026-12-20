@@ -13,3 +13,9 @@ export {
   SHADOW_MAP_SIZES,
 } from './PerformanceManager.js';
 export { RenderLoop, type RenderLoopCallbacks } from './RenderLoop.js';
+export {
+  StreamingManager,
+  type StreamingManagerOptions,
+  type StreamingStats,
+  type StreamMeshDescriptor,
+} from './StreamingManager.js';

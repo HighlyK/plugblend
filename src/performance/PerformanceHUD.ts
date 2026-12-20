@@ -66,6 +66,8 @@ export class PerformanceHUD {
         <span style="color:#94a3b8">Triangles</span><span data-k="tris">0</span>
         <span style="color:#94a3b8">GPU Geom / Tex</span><span data-k="gpu">0 / 0</span>
         <span style="color:#94a3b8">Instanced</span><span data-k="inst">0</span>
+        <span style="color:#94a3b8">Streamed</span><span data-k="stream">direct</span>
+        <span style="color:#94a3b8">LOD / MaxTex</span><span data-k="lod">100% / 2048</span>
         <span style="color:#94a3b8">JS Heap</span><span data-k="mem">n/a</span>
       </div>
     `;
@@ -125,6 +127,16 @@ export class PerformanceHUD {
     }
     if (this.els.inst) {
       this.els.inst.textContent = String(metrics.instancedBatches);
+    }
+    if (this.els.stream) {
+      const total = metrics.totalStreamMeshes ?? 0;
+      const hydrated = metrics.hydratedMeshes ?? 0;
+      const culled = metrics.culledStreamMeshes ?? 0;
+      this.els.stream.textContent =
+        total > 0 ? `${hydrated}/${total} (${culled} culled)` : 'direct';
+    }
+    if (this.els.lod) {
+      this.els.lod.textContent = `${Math.round(settings.lodBias * 100)}% / ${settings.maxTextureSize}px`;
     }
     if (this.els.mem) {
       this.els.mem.textContent = metrics.memoryMB !== null ? `${metrics.memoryMB.toFixed(1)} MB` : 'n/a';

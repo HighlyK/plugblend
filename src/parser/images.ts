@@ -30,6 +30,13 @@ export function detectImageMimeType(bytes: Uint8Array): { mimeType: string | nul
   ) {
     return { mimeType: 'image/webp', isHdr: false };
   }
+  // TIFF: II*\0 (little-endian) or MM\0* (big-endian)
+  if (
+    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
+  ) {
+    return { mimeType: 'image/tiff', isHdr: false };
+  }
   // Radiance HDR: "#?"
   if (bytes[0] === 0x23 && bytes[1] === 0x3f) {
     return { mimeType: 'image/vnd.radiance', isHdr: true };
@@ -50,14 +57,18 @@ export function detectImageMimeType(bytes: Uint8Array): { mimeType: string | nul
 }
 
 /**
- * Extracts `IM` (Image) blocks, unpacking embedded `PackedFile` / `ImagePackedFile` payloads,
- * reading `colorspace_settings.name`, detecting HDR/EXR & web formats, and optionally
- * resolving external file references via `resolveExternalAsset`.
+ * Extracts `IM` (Image) blocks, unpacking embedded `PackedFile` / `ImagePackedFile` payloads
+ * through `file.source` (compatible with paged multi-GB Seekable Zstd `.blend` files!),
+ * supporting PNG, JPEG, WebP, GIF, BMP, TIFF, HDR, and OpenEXR.
+ *
+ * When `skipPayloadsFor` or `allowedPayloadAddrs` is provided, unreferenced huge packed
+ * images keep their metadata without decompressing 100MB+ unused textures!
  */
 export async function extractImages(
   file: BlendFile,
   warnings: BlendWarning[],
   resolveExternalAsset?: ExternalAssetResolver,
+  allowedPayloadAddrs?: Set<bigint>,
 ): Promise<Map<bigint, BlendImageData>> {
   const images = new Map<bigint, BlendImageData>();
   const imageBlocks = file.blocksByCode.get('IM') ?? [];
@@ -84,6 +95,9 @@ export async function extractImages(
       }
     }
 
+    const shouldLoadPayload =
+      !allowedPayloadAddrs || allowedPayloadAddrs.has(block.oldAddress);
+
     let packed = false;
     let payload: Uint8Array | null = null;
     let mimeType: string | null = null;
@@ -96,13 +110,18 @@ export async function extractImages(
       const dataBlock = dataAddr !== 0n ? resolveBlock(file, dataAddr, im.ownerAddress) : undefined;
       if (dataBlock && size > 0) {
         const actualSize = Math.min(size, dataBlock.size);
-        const slice = file.bytes.subarray(dataBlock.dataOffset, dataBlock.dataOffset + actualSize);
         packed = true;
-        const detected = detectImageMimeType(slice);
+        // Peek only the first 16 bytes first so unsupported/unreferenced huge textures don't decompress 200MB!
+        const headerBytes = file.source.readBytes(dataBlock.dataOffset, Math.min(16, actualSize));
+        const detected = detectImageMimeType(headerBytes);
         if (detected.mimeType) {
-          payload = slice;
           mimeType = detected.mimeType;
           isHdr = isHdr || detected.isHdr;
+          if (shouldLoadPayload) {
+            // Copy out cleanly when paged so LRU frame eviction never invalidates payload
+            const rawSlice = file.source.readBytes(dataBlock.dataOffset, actualSize);
+            payload = file.source.isPaged ? rawSlice.slice() : rawSlice;
+          }
         } else {
           warnings.push({
             code: 'IMAGE_FORMAT_UNSUPPORTED',
@@ -114,7 +133,7 @@ export async function extractImages(
       }
     }
 
-    if (!payload && filepath && resolveExternalAsset) {
+    if (!payload && shouldLoadPayload && filepath && resolveExternalAsset) {
       try {
         const resolved = await resolveExternalAsset(filepath, name);
         if (resolved && resolved.byteLength > 0) {

@@ -1,4 +1,5 @@
 import type { BlendBlock, BlendFile, BlendHeader, DnaField, DnaStruct, SdnaTable } from '../core/types.js';
+import type { BlendByteSource } from './byte-source.js';
 
 const utf8Decoder = new TextDecoder('utf-8');
 
@@ -14,13 +15,16 @@ function readAscii(bytes: Uint8Array, start: number, len: number): string {
  * Parses the `DNA1` SDNA block into a complete runtime struct/field offset catalog.
  */
 export function parseSdna(
-  bytes: Uint8Array,
+  source: BlendByteSource | Uint8Array,
   dnaBlock: BlendBlock,
   header: BlendHeader,
 ): SdnaTable {
   const le = header.endianness === 'little';
   const ptrSize = header.pointerSize;
-  const sub = bytes.subarray(dnaBlock.dataOffset, dnaBlock.dataOffset + dnaBlock.size);
+  const sub =
+    source instanceof Uint8Array
+      ? source.subarray(dnaBlock.dataOffset, dnaBlock.dataOffset + dnaBlock.size)
+      : source.readBytes(dnaBlock.dataOffset, dnaBlock.size);
   const view = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
 
   let pos = 0;
@@ -181,20 +185,30 @@ export function parseSdna(
 }
 
 /**
- * Dynamic, zero-copy DNA-driven struct reader.
+ * Dynamic, zero-copy DNA-driven struct reader backed by `BlendByteSource`
+ * (works seamlessly on both flat buffers and paged multi-GB Seekable Zstd streams).
  */
 export class StructReader {
   readonly file: BlendFile;
   readonly struct: DnaStruct;
   readonly baseOffset: number;
   readonly ownerAddress: bigint;
+  /** Original `.blend` `oldAddress` of the block holding this struct (`0n` for embedded sub-structs). */
+  readonly blockAddress: bigint;
   private readonly le: boolean;
 
-  constructor(file: BlendFile, struct: DnaStruct, baseOffset: number, ownerAddress = 0n) {
+  constructor(
+    file: BlendFile,
+    struct: DnaStruct,
+    baseOffset: number,
+    ownerAddress = 0n,
+    blockAddress = 0n,
+  ) {
     this.file = file;
     this.struct = struct;
     this.baseOffset = baseOffset;
     this.ownerAddress = ownerAddress;
+    this.blockAddress = blockAddress;
     this.le = file.header.endianness === 'little';
   }
 
@@ -221,29 +235,29 @@ export class StructReader {
     const f = this.struct.fieldMap.get(fieldName);
     if (!f) return fallback;
     const off = this.baseOffset + f.offset;
-    const v = this.file.view;
+    const src = this.file.source;
     switch (f.type) {
       case 'char':
       case 'int8_t':
-        return v.getInt8(off);
+        return src.getInt8(off);
       case 'uchar':
       case 'uint8_t':
-        return v.getUint8(off);
+        return src.getUint8(off);
       case 'short':
       case 'int16_t':
-        return v.getInt16(off, this.le);
+        return src.getInt16(off, this.le);
       case 'ushort':
       case 'uint16_t':
-        return v.getUint16(off, this.le);
+        return src.getUint16(off, this.le);
       case 'uint':
       case 'uint32_t':
-        return v.getUint32(off, this.le);
+        return src.getUint32(off, this.le);
       case 'int64_t':
-        return Number(v.getBigInt64(off, this.le));
+        return Number(src.getBigInt64(off, this.le));
       case 'uint64_t':
-        return Number(v.getBigUint64(off, this.le));
+        return Number(src.getBigUint64(off, this.le));
       default:
-        return v.getInt32(off, this.le);
+        return src.getInt32(off, this.le);
     }
   }
 
@@ -251,18 +265,18 @@ export class StructReader {
     const f = this.struct.fieldMap.get(fieldName);
     if (!f) return fallback;
     const off = this.baseOffset + f.offset;
-    const v = this.file.view;
+    const src = this.file.source;
     switch (f.elementSize) {
       case 1:
-        return v.getUint8(off);
+        return src.getUint8(off);
       case 2:
-        return v.getUint16(off, this.le);
+        return src.getUint16(off, this.le);
       case 4:
-        return v.getUint32(off, this.le);
+        return src.getUint32(off, this.le);
       case 8:
-        return Number(v.getBigUint64(off, this.le));
+        return Number(src.getBigUint64(off, this.le));
       default:
-        return v.getUint32(off, this.le);
+        return src.getUint32(off, this.le);
     }
   }
 
@@ -271,9 +285,9 @@ export class StructReader {
     if (!f) return fallback;
     const off = this.baseOffset + f.offset;
     if (f.type === 'double') {
-      return this.file.view.getFloat64(off, this.le);
+      return this.file.source.getFloat64(off, this.le);
     }
-    return this.file.view.getFloat32(off, this.le);
+    return this.file.source.getFloat32(off, this.le);
   }
 
   floatArray(fieldName: string): number[] {
@@ -281,14 +295,14 @@ export class StructReader {
     if (!f) return [];
     const off = this.baseOffset + f.offset;
     const out = new Array<number>(f.arrayLength);
-    const v = this.file.view;
+    const { view, offset: o } = this.file.source.sliceView(off, f.size);
     if (f.type === 'double') {
       for (let i = 0; i < f.arrayLength; i++) {
-        out[i] = v.getFloat64(off + i * 8, this.le);
+        out[i] = view.getFloat64(o + i * 8, this.le);
       }
     } else {
       for (let i = 0; i < f.arrayLength; i++) {
-        out[i] = v.getFloat32(off + i * 4, this.le);
+        out[i] = view.getFloat32(o + i * 4, this.le);
       }
     }
     return out;
@@ -297,7 +311,7 @@ export class StructReader {
   string(fieldName: string): string {
     const f = this.struct.fieldMap.get(fieldName);
     if (!f) return '';
-    return readCString(this.file.bytes, this.baseOffset + f.offset, f.size);
+    return readCStringFromSource(this.file.source, this.baseOffset + f.offset, f.size);
   }
 
   sub(fieldName: string): StructReader | null {
@@ -353,9 +367,9 @@ export function resolveBlock(
 export function readPointer(file: BlendFile, offset: number): bigint {
   const le = file.header.endianness === 'little';
   if (file.header.pointerSize === 8) {
-    return file.view.getBigUint64(offset, le);
+    return file.source.getBigUint64(offset, le);
   }
-  return BigInt(file.view.getUint32(offset, le));
+  return BigInt(file.source.getUint32(offset, le));
 }
 
 export function readCString(bytes: Uint8Array, start: number, maxLength: number): string {
@@ -365,6 +379,21 @@ export function readCString(bytes: Uint8Array, start: number, maxLength: number)
     end++;
   }
   return utf8Decoder.decode(bytes.subarray(start, end));
+}
+
+export function readCStringFromSource(
+  source: BlendByteSource,
+  start: number,
+  maxLength: number,
+): string {
+  const clamped = Math.min(maxLength, Math.max(0, source.byteLength - start));
+  if (clamped <= 0) return '';
+  const slice = source.readBytes(start, clamped);
+  let end = 0;
+  while (end < slice.byteLength && slice[end] !== 0) {
+    end++;
+  }
+  return utf8Decoder.decode(slice.subarray(0, end));
 }
 
 export function readBlockStruct(
@@ -379,7 +408,7 @@ export function readBlockStruct(
   if (!struct) return null;
   const offset = block.dataOffset + index * struct.size;
   if (offset + struct.size > block.dataOffset + block.size) return null;
-  return new StructReader(file, struct, offset, block.ownerAddress);
+  return new StructReader(file, struct, offset, block.ownerAddress, index === 0 ? block.oldAddress : 0n);
 }
 
 export function readPointerStruct(
@@ -430,9 +459,14 @@ export function readPointerArray(
   if (!block) return [];
   const ptrSize = file.header.pointerSize;
   const maxCount = Math.min(count, Math.floor(block.size / ptrSize));
+  const le = file.header.endianness === 'little';
+  const { view, offset: o } = file.source.sliceView(block.dataOffset, maxCount * ptrSize);
   const out = new Array<bigint>(maxCount);
   for (let i = 0; i < maxCount; i++) {
-    out[i] = readPointer(file, block.dataOffset + i * ptrSize);
+    out[i] =
+      ptrSize === 8
+        ? view.getBigUint64(o + i * 8, le)
+        : BigInt(view.getUint32(o + i * 4, le));
   }
   return out;
 }

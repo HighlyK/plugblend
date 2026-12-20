@@ -73,6 +73,12 @@ export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
         mt.positionDeltas = detachCompact(mt.positionDeltas);
         add(mt.positionDeltas);
       }
+      if (prim.customAttributes) {
+        for (const attr of Object.values(prim.customAttributes)) {
+          attr.array = detachCompact(attr.array);
+          add(attr.array);
+        }
+      }
     }
   }
 

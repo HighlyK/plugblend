@@ -21,8 +21,14 @@ import type {
 } from '../core/types.js';
 import type { PlugBlendExtensionRegistry } from '../extensions/registry.js';
 import type { ResourceTracker } from '../performance/disposal.js';
+import { StreamingManager } from '../performance/StreamingManager.js';
 import { GeometryOptimizer } from './GeometryOptimizer.js';
 import { MaterialBuilder } from './MaterialBuilder.js';
+import {
+  buildAdaptiveMeshOrLod,
+  getGeometryTriangleCount,
+  simplifyBufferGeometry,
+} from './MeshSimplifier.js';
 
 export interface SceneBuildOptions {
   sceneIndex?: number;
@@ -31,7 +37,15 @@ export interface SceneBuildOptions {
   autoInstanceThreshold?: number;
   proceduralShaderTarget?: 'webgl' | 'tsl' | 'none';
   maxAnisotropy?: number;
+  maxTextureSize?: number;
   castShadows?: boolean;
+  lazyLoad?: boolean;
+  frustumStreaming?: boolean;
+  lodBias?: number;
+  maxTriangles?: number;
+  uploadBudgetMs?: number;
+  onMeshHydrated?: (mesh: THREE.Mesh) => void;
+  onRequestRender?: () => void;
   extensions?: PlugBlendExtensionRegistry;
 }
 
@@ -43,6 +57,8 @@ export interface BuiltBlendScene {
   objectsByNodeId: Map<number, THREE.Object3D>;
   meshes: THREE.Mesh[];
   materialsByName: Map<string, THREE.Material>;
+  materialBuilder: MaterialBuilder;
+  streamingManager: StreamingManager | null;
   cameras: THREE.Camera[];
   cameraDofByName: Map<string, SerializedCameraDof>;
   activeBlendCamera: THREE.Camera | null;
@@ -134,10 +150,12 @@ function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light
     const outer = light.outerConeAngle ?? Math.PI / 4;
     const inner = light.innerConeAngle ?? outer * 0.85;
     const penumbra = outer > 1e-4 ? Math.max(0, Math.min(1, 1 - inner / outer)) : 0;
-    const spot = new THREE.SpotLight(color, light.intensity, light.range ?? 0, outer, penumbra, 2);
+    const spotIntensity = Math.min(48, Math.max(0.05, light.intensity * 0.24));
+    const spot = new THREE.SpotLight(color, spotIntensity, light.range ?? 0, outer, penumbra, 2);
     spot.name = light.name;
     spot.castShadow = castShadows;
     spot.shadow.mapSize.set(1024, 1024);
+    spot.shadow.bias = -0.0005;
     spot.target.position.set(0, 0, -1);
     spot.add(spot.target);
     return spot;
@@ -148,9 +166,10 @@ function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light
       RectAreaLightUniformsLib.init();
       rectAreaLibInitialized = true;
     }
+    const areaIntensity = Math.min(4.5, Math.max(0.05, light.intensity * 0.3));
     const rect = new THREE.RectAreaLight(
       color,
-      Math.max(0.01, light.intensity),
+      areaIntensity,
       light.areaSize ?? 1,
       light.areaSizeY ?? light.areaSize ?? 1,
     );
@@ -158,7 +177,8 @@ function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light
     return rect;
   }
 
-  const pt = new THREE.PointLight(color, light.intensity, light.range ?? 0, 2);
+  const ptIntensity = Math.min(60, Math.max(0.05, light.intensity * 0.35));
+  const pt = new THREE.PointLight(color, ptIntensity, light.range ?? 0, 2);
   pt.name = light.name;
   pt.castShadow = castShadows;
   return pt;
@@ -185,12 +205,48 @@ export async function buildThreeSceneFromParsed(
   const armaturesById = new Map<number, ParsedArmature>(parsed.armatures.map((a) => [a.id, a]));
 
   const geomOpt = new GeometryOptimizer(tracker);
+  // Preserve full 4K detail for small-texture-count hero scenes (e.g. 5000x2500 equirectangular starfield!)
+  const packedImgCount = parsed.stats.packedImageCount ?? parsed.images.filter((i) => i.packed).length;
+  const effectiveMaxTex =
+    packedImgCount > 0 && packedImgCount <= 4
+      ? Math.max(options.maxTextureSize ?? 2048, 4096)
+      : (options.maxTextureSize ?? 2048);
   const matBuilder = new MaterialBuilder(tracker, {
     proceduralShaderTarget: options.proceduralShaderTarget ?? 'webgl',
     maxAnisotropy: options.maxAnisotropy ?? 4,
+    maxTextureSize: effectiveMaxTex,
     extensions: options.extensions,
     warnings: parsed.warnings,
   });
+
+  const lodBias = options.lodBias ?? 1.0;
+  const maxTriangles = options.maxTriangles ?? 2_000_000;
+  const sceneTriTotal = Math.max(1, parsed.stats.triangleCount);
+  const sceneTriScale =
+    sceneTriTotal > maxTriangles
+      ? Math.max(0.12, Math.min(1.0, maxTriangles / sceneTriTotal))
+      : 1.0;
+
+  // Enable view-dependent frustum streaming on complex scenes (>120K tris or >35 nodes)
+  const useStreaming =
+    (options.lazyLoad || options.frustumStreaming) &&
+    (sceneTriTotal > 120_000 || sceneDesc.nodes.length > 35);
+
+  const streamingManager = useStreaming
+    ? new StreamingManager({
+        geomOpt,
+        matBuilder,
+        materialsById,
+        imagesById,
+        tracker,
+        sceneTriangleCount: sceneTriTotal,
+        onMeshHydrated: options.onMeshHydrated,
+        onRequestRender: options.onRequestRender,
+      })
+    : null;
+  if (streamingManager) {
+    streamingManager.setShadowsEnabled(castShadows);
+  }
 
   const root = new THREE.Group();
   root.name = sceneDesc.name;
@@ -212,8 +268,19 @@ export async function buildThreeSceneFromParsed(
   }
   for (const rb of sceneDesc.rigidBodies) excludedNames.add(rb.objectName);
   for (const pc of sceneDesc.pointCaches) excludedNames.add(pc.objectName);
+  const geoNodesPlaceholderNodeIds = new Set<number>();
   for (const node of sceneDesc.nodes) {
     if (excludedNames.has(node.name)) excludedNodeIds.add(node.id);
+    if (node.meshId !== null && meshesById.has(node.meshId)) {
+      const md = meshesById.get(node.meshId)!;
+      const hasUnevalGN = node.modifiers.some((m) => m.type === 'NodesModifierData' && !m.evaluated);
+      const hasMat =
+        node.materialIds.some((id) => id !== null) || md.materialIds.some((id) => id !== null);
+      if (hasUnevalGN && !hasMat && md.triangleCount <= 12) {
+        geoNodesPlaceholderNodeIds.add(node.id);
+        excludedNodeIds.add(node.id);
+      }
+    }
   }
 
   // Plan automatic InstancedMesh batching for repeated static objects
@@ -259,52 +326,110 @@ export async function buildThreeSceneFromParsed(
       obj = light;
     } else if (node.meshId !== null && meshesById.has(node.meshId)) {
       const meshData = meshesById.get(node.meshId)!;
-      const builtPrims = geomOpt.getOrBuildMesh(meshData);
-      const isSkinned = Boolean(node.skin && meshData.hasSkinning);
+      if (geoNodesPlaceholderNodeIds.has(node.id)) {
+        const placeholder = new THREE.Group();
+        placeholder.name = node.name;
+        applyLocalMatrix(placeholder, node.localMatrixYUp);
+        placeholder.userData.blenderType = node.blenderType;
+        placeholder.userData.collections = node.collections;
+        placeholder.userData.modifiers = node.modifiers;
+        placeholder.userData.customProperties = node.customProperties;
+        placeholder.userData.name = node.name;
+        objectsByNodeId.set(node.id, placeholder);
+        objectsByName.set(node.name, placeholder);
+        continue;
+      }
 
-      if (builtPrims.length === 1) {
-        const bp = builtPrims[0];
-        const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
-        const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
-        const meshObj = isSkinned
-          ? new THREE.SkinnedMesh(bp.geometry, mat)
-          : new THREE.Mesh(bp.geometry, mat);
-        meshObj.name = node.name;
-        meshObj.castShadow = castShadows;
-        meshObj.receiveShadow = castShadows;
-        meshObj.frustumCulled = !isSkinned;
-        if (bp.morphTargetNames.length > 0) {
-          meshObj.updateMorphTargets();
-          meshObj.morphTargetInfluences = [...bp.morphTargetDefaults];
-          meshObj.morphTargetDictionary = Object.fromEntries(
-            bp.morphTargetNames.map((n, i) => [n, i]),
-          );
+      const isSkinned = Boolean(node.skin && meshData.hasSkinning);
+      const isAnimatedOrCloth =
+        excludedNodeIds.has(node.id) ||
+        meshData.shapeKeyNames.length > 0 ||
+        node.modifiers.some((m) => m.name.toLowerCase().includes('cloth'));
+
+      if (streamingManager && !isSkinned && !isAnimatedOrCloth) {
+        // Lightweight AABB proxy anchor — geometry & textures stream on demand when in camera frustum!
+        const anchor = new THREE.Group();
+        anchor.name = node.name;
+        const localBox = new THREE.Box3();
+        if (meshData.bboxMin && meshData.bboxMax) {
+          localBox.min.set(meshData.bboxMin[0], meshData.bboxMin[1], meshData.bboxMin[2]);
+          localBox.max.set(meshData.bboxMax[0], meshData.bboxMax[1], meshData.bboxMax[2]);
         }
-        obj = meshObj;
+        streamingManager.register({ node, anchor, meshData, localBox });
+        obj = anchor;
       } else {
-        const group = new THREE.Group();
-        group.name = node.name;
-        for (let pi = 0; pi < builtPrims.length; pi++) {
-          const bp = builtPrims[pi];
+        const builtPrims = geomOpt.getOrBuildMesh(meshData);
+        const allowLod = !isSkinned && !isAnimatedOrCloth && (lodBias < 0.96 || sceneTriScale < 0.96);
+
+        if (builtPrims.length === 1) {
+          const bp = builtPrims[0];
           const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
           const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
-          const primMesh = isSkinned
-            ? new THREE.SkinnedMesh(bp.geometry, mat)
-            : new THREE.Mesh(bp.geometry, mat);
-          primMesh.name = `${node.name}_prim${pi}`;
-          primMesh.castShadow = castShadows;
-          primMesh.receiveShadow = castShadows;
-          primMesh.frustumCulled = !isSkinned;
-          if (bp.morphTargetNames.length > 0) {
-            primMesh.updateMorphTargets();
-            primMesh.morphTargetInfluences = [...bp.morphTargetDefaults];
-            primMesh.morphTargetDictionary = Object.fromEntries(
-              bp.morphTargetNames.map((n, i) => [n, i]),
-            );
+          if (allowLod && bp.morphTargetNames.length === 0) {
+            obj = buildAdaptiveMeshOrLod(bp.geometry, mat, {
+              lodBias,
+              sceneTriangleScale: sceneTriScale,
+              enableMultiLevelLod: true,
+              castShadow: castShadows,
+              receiveShadow: castShadows,
+              name: node.name,
+              tracker,
+            });
+          } else {
+            const meshObj = isSkinned
+              ? new THREE.SkinnedMesh(bp.geometry, mat)
+              : new THREE.Mesh(bp.geometry, mat);
+            meshObj.name = node.name;
+            meshObj.castShadow = castShadows;
+            meshObj.receiveShadow = castShadows;
+            meshObj.frustumCulled = !isSkinned;
+            if (bp.morphTargetNames.length > 0) {
+              meshObj.updateMorphTargets();
+              meshObj.morphTargetInfluences = [...bp.morphTargetDefaults];
+              meshObj.morphTargetDictionary = Object.fromEntries(
+                bp.morphTargetNames.map((n, i) => [n, i]),
+              );
+            }
+            obj = meshObj;
           }
-          group.add(primMesh);
+        } else {
+          const group = new THREE.Group();
+          group.name = node.name;
+          for (let pi = 0; pi < builtPrims.length; pi++) {
+            const bp = builtPrims[pi];
+            const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
+            const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
+            if (allowLod && bp.morphTargetNames.length === 0) {
+              const lodOrMesh = buildAdaptiveMeshOrLod(bp.geometry, mat, {
+                lodBias,
+                sceneTriangleScale: sceneTriScale,
+                enableMultiLevelLod: true,
+                castShadow: castShadows,
+                receiveShadow: castShadows,
+                name: `${node.name}_prim${pi}`,
+                tracker,
+              });
+              group.add(lodOrMesh);
+            } else {
+              const primMesh = isSkinned
+                ? new THREE.SkinnedMesh(bp.geometry, mat)
+                : new THREE.Mesh(bp.geometry, mat);
+              primMesh.name = `${node.name}_prim${pi}`;
+              primMesh.castShadow = castShadows;
+              primMesh.receiveShadow = castShadows;
+              primMesh.frustumCulled = !isSkinned;
+              if (bp.morphTargetNames.length > 0) {
+                primMesh.updateMorphTargets();
+                primMesh.morphTargetInfluences = [...bp.morphTargetDefaults];
+                primMesh.morphTargetDictionary = Object.fromEntries(
+                  bp.morphTargetNames.map((n, i) => [n, i]),
+                );
+              }
+              group.add(primMesh);
+            }
+          }
+          obj = group;
         }
-        obj = group;
       }
     } else {
       const grp = new THREE.Group();
@@ -355,7 +480,25 @@ export async function buildThreeSceneFromParsed(
   }
 
   // 3. Emit automatic InstancedMesh batches for repeated static objects
+  //    Enforce a global auto-instanced triangle budget so cloned multi-island / collection
+  //    instances (e.g. 5x city_c in Blender 3.3 Splash) stay crisp AND smooth!
   const tmpM4 = new THREE.Matrix4();
+  let totalAutoInstTris = 0;
+  for (const group of autoInstPlan.groups) {
+    const md = meshesById.get(group.meshId);
+    if (md) {
+      const pTris = md.primitives[group.primitiveIndex]?.indices.length
+        ? md.primitives[group.primitiveIndex].indices.length / 3
+        : md.triangleCount;
+      totalAutoInstTris += pTris * group.nodes.length;
+    }
+  }
+  const autoInstBudget = Math.max(500_000, maxTriangles * 0.65);
+  const autoBudgetRatio =
+    totalAutoInstTris > autoInstBudget
+      ? Math.max(0.14, Math.min(1.0, autoInstBudget / totalAutoInstTris))
+      : 1.0;
+
   for (const group of autoInstPlan.groups) {
     const meshData = meshesById.get(group.meshId);
     if (!meshData) continue;
@@ -363,10 +506,22 @@ export async function buildThreeSceneFromParsed(
     const bp = builtPrims[group.primitiveIndex];
     if (!bp) continue;
     const mat = await matBuilder.getOrBuildMaterial(group.materialId, materialsById, imagesById);
-    const inst = new THREE.InstancedMesh(bp.geometry, mat, group.nodes.length);
+    const autoProtoTris = getGeometryTriangleCount(bp.geometry);
+    const autoTotalTris = autoProtoTris * group.nodes.length;
+    const effectiveAutoRatio = Math.min(autoBudgetRatio, sceneTriScale * lodBias);
+    const autoGeom =
+      effectiveAutoRatio < 0.85 && autoTotalTris > 80_000 && autoProtoTris >= 1200
+        ? simplifyBufferGeometry(bp.geometry, {
+            targetRatio: Math.max(0.14, effectiveAutoRatio),
+            minTriangles: 800,
+            tracker,
+          })
+        : bp.geometry;
+    const finalAutoTris = getGeometryTriangleCount(autoGeom) * group.nodes.length;
+    const inst = new THREE.InstancedMesh(autoGeom, mat, group.nodes.length);
     inst.name = `${meshData.name}_Instanced_${instancedBatches}`;
-    inst.castShadow = castShadows;
-    inst.receiveShadow = castShadows;
+    inst.castShadow = castShadows && !mat.transparent && finalAutoTris < 120_000;
+    inst.receiveShadow = castShadows && !mat.transparent;
     inst.frustumCulled = true;
     inst.userData.blenderType = 'AUTO_INSTANCED_MESH';
     inst.userData.instanceNames = group.nodes.map((n) => n.name);
@@ -389,26 +544,66 @@ export async function buildThreeSceneFromParsed(
     instancedBatches++;
   }
 
-  // 4. Emit Geometry Nodes InstancedMesh batches
+  // 4. Emit Geometry Nodes & ParticleSystem InstancedMesh batches
+  //    Enforce a strict GLOBAL instanced triangle budget across ALL scatter batches so
+  //    87M+ particle-tree triangles (e.g. Blender 3.3 Splash) stay smooth (~1M tris) at 60 FPS!
+  let totalGeoInstTris = 0;
+  for (const batch of sceneDesc.geoNodesBatches) {
+    const md = meshesById.get(batch.meshId);
+    if (md) totalGeoInstTris += md.triangleCount * batch.count;
+  }
+  const instTriBudget = Math.min(800_000, Math.max(200_000, maxTriangles * 0.35));
+  const globalInstRatio =
+    totalGeoInstTris > instTriBudget
+      ? Math.max(0.006, Math.min(1.0, instTriBudget / totalGeoInstTris))
+      : 1.0;
+
+  // Split budget reduction cleanly between prototype simplification and deterministic uniform stride
+  const protoRatio =
+    globalInstRatio < 1.0 ? Math.max(0.18, Math.min(lodBias, Math.cbrt(globalInstRatio))) : lodBias;
+  const globalCountKeep =
+    globalInstRatio < 1.0 ? Math.max(0.02, Math.min(1.0, globalInstRatio / Math.max(0.18, protoRatio))) : 1.0;
+
   for (const batch of sceneDesc.geoNodesBatches) {
     const meshData = meshesById.get(batch.meshId);
     if (!meshData) continue;
     const builtPrims = geomOpt.getOrBuildMesh(meshData);
+
+    const stride =
+      globalCountKeep < 0.95 && batch.count > 12
+        ? Math.max(1, Math.min(48, Math.round(1 / globalCountKeep)))
+        : 1;
+    const emitCount = Math.max(1, Math.ceil(batch.count / stride));
+
     for (let pi = 0; pi < builtPrims.length; pi++) {
       const bp = builtPrims[pi];
       const matId = batch.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
       const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
-      const inst = new THREE.InstancedMesh(bp.geometry, mat, batch.count);
+
+      // Simplify dense prototype meshes used across massive scatter batches
+      const protoTris = getGeometryTriangleCount(bp.geometry);
+      const instGeom =
+        protoRatio < 0.9 && protoTris >= 220 && emitCount * protoTris > 35_000
+          ? simplifyBufferGeometry(bp.geometry, {
+              targetRatio: Math.max(0.14, protoRatio),
+              minTriangles: 180,
+              tracker,
+            })
+          : bp.geometry;
+
+      const inst = new THREE.InstancedMesh(instGeom, mat, emitCount);
       inst.name = `${batch.sourceObjectName}_${batch.nodeGroupName}_GeoInst_${pi}`;
-      inst.castShadow = castShadows;
+      inst.castShadow = castShadows && totalGeoInstTris < 1_500_000 && emitCount <= 250;
       inst.receiveShadow = castShadows;
       inst.frustumCulled = true;
       inst.userData.blenderType = 'GEONODES_INSTANCED_MESH';
 
-      for (let i = 0; i < batch.count; i++) {
+      let outIdx = 0;
+      for (let i = 0; i < batch.count && outIdx < emitCount; i += stride) {
         tmpM4.fromArray(batch.matricesYUp, i * 16);
-        inst.setMatrixAt(i, tmpM4);
+        inst.setMatrixAt(outIdx++, tmpM4);
       }
+      inst.count = outIdx;
       inst.instanceMatrix.needsUpdate = true;
       inst.computeBoundingSphere();
       root.add(inst);
@@ -531,6 +726,8 @@ export async function buildThreeSceneFromParsed(
     objectsByNodeId,
     meshes,
     materialsByName: matBuilder.getBuiltMaterials(),
+    materialBuilder: matBuilder,
+    streamingManager,
     cameras,
     cameraDofByName,
     activeBlendCamera,

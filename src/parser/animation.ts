@@ -1,4 +1,5 @@
 import {
+  blenderCameraOrLightMatrixToGltf,
   blenderMatrixToGltf,
   composeTRS,
   eulerToQuat,
@@ -11,7 +12,7 @@ import {
 } from '../utils/math.js';
 import {
   readBlockStruct,
-  readCString,
+  readCStringFromSource,
   readPointerArray,
   readPointerStruct,
   resolveBlock,
@@ -48,7 +49,7 @@ function readFCurve(file: BlendFile, fc: StructReader): ParsedFCurve | null {
   const pathBlock = resolveBlock(file, pathAddr, fc.ownerAddress);
   if (!pathBlock) return null;
 
-  const rnaPath = readCString(file.bytes, pathBlock.dataOffset, pathBlock.size);
+  const rnaPath = readCStringFromSource(file.source, pathBlock.dataOffset, pathBlock.size);
   if (!rnaPath) return null;
 
   const arrayIndex = fc.int('array_index', 0);
@@ -68,18 +69,22 @@ function readFCurve(file: BlendFile, fc: StructReader): ParsedFCurve | null {
 
   const le = file.header.endianness === 'little';
   const keys: BezKey[] = new Array(count);
+  const { bytes: bzBytes, view: bzView, offset: bzBase } = file.source.sliceView(
+    beztBlock.dataOffset,
+    count * stride,
+  );
 
   for (let i = 0; i < count; i++) {
-    const base = beztBlock.dataOffset + i * stride;
+    const base = bzBase + i * stride;
     const vo = base + vecOff;
     keys[i] = {
-      hlx: file.view.getFloat32(vo, le),
-      hly: file.view.getFloat32(vo + 4, le),
-      px: file.view.getFloat32(vo + 12, le),
-      py: file.view.getFloat32(vo + 16, le),
-      hrx: file.view.getFloat32(vo + 24, le),
-      hry: file.view.getFloat32(vo + 28, le),
-      ipo: file.bytes[base + ipoOff],
+      hlx: bzView.getFloat32(vo, le),
+      hly: bzView.getFloat32(vo + 4, le),
+      px: bzView.getFloat32(vo + 12, le),
+      py: bzView.getFloat32(vo + 16, le),
+      hrx: bzView.getFloat32(vo + 24, le),
+      hry: bzView.getFloat32(vo + 28, le),
+      ipo: bzBytes[base + ipoOff],
     };
   }
 
@@ -435,51 +440,53 @@ export function extractAnimations(
     const baseDscale = obReader?.has('dscale') ? obReader.floatArray('dscale') : [1, 1, 1];
     const rotMode = obReader?.int('rotmode', 1) ?? 1;
 
-    // Emit Object translation channel
+    // Check whether this object has a non-identity `parentinv` that must be baked into animated local TRS
+    // so parented objects (e.g., `cube_diorama.blend` / Blender 5.3) never teleport away when animated!
+    const hasNonIdentityParentInv = (() => {
+      if (obj.parentAddress === 0n || !obj.hasValidParentInv) return false;
+      const m = obj.parentInvBlender;
+      for (let i = 0; i < 16; i++) {
+        const exp = i % 5 === 0 ? 1 : 0;
+        if (Math.abs(m[i] - exp) > 1e-4) return true;
+      }
+      return false;
+    })();
+
     const activeLoc = locCurves.filter((c): c is ParsedFCurve => Boolean(c));
-    if (activeLoc.length > 0) {
-      const frames = buildSampleFrames(activeLoc);
+    const activeQuat = rotQuatCurves.filter((c): c is ParsedFCurve => Boolean(c));
+    const activeEul = rotEulCurves.filter((c): c is ParsedFCurve => Boolean(c));
+    const activeScale = scaleCurves.filter((c): c is ParsedFCurve => Boolean(c));
+
+    if (
+      hasNonIdentityParentInv &&
+      (activeLoc.length > 0 || activeQuat.length > 0 || activeEul.length > 0 || activeScale.length > 0)
+    ) {
+      const allObjCurves = [...activeLoc, ...activeQuat, ...activeEul, ...activeScale];
+      const frames = buildSampleFrames(allObjCurves);
       const startF = frames[0] ?? 0;
       const times = new Float32Array(frames.length);
-      const values = new Float32Array(frames.length * 3);
+      const tVals = new Float32Array(frames.length * 3);
+      const rVals = new Float32Array(frames.length * 4);
+      const sVals = new Float32Array(frames.length * 3);
+      const useQuat = activeQuat.length > 0 || rotMode === 0;
+      const safeDscale =
+        baseDscale.length === 3 &&
+        (Math.abs(baseDscale[0]) > 1e-8 || Math.abs(baseDscale[1]) > 1e-8 || Math.abs(baseDscale[2]) > 1e-8)
+          ? baseDscale
+          : [1, 1, 1];
+
       for (let i = 0; i < frames.length; i++) {
         const f = frames[i];
         times[i] = Math.max(0, (f - startF) / fps);
         const bx = (locCurves[0] ? evaluateFCurveAtFrame(locCurves[0], f) : baseLoc[0] ?? 0) + (baseDloc[0] ?? 0);
         const by = (locCurves[1] ? evaluateFCurveAtFrame(locCurves[1], f) : baseLoc[1] ?? 0) + (baseDloc[1] ?? 0);
         const bz = (locCurves[2] ? evaluateFCurveAtFrame(locCurves[2], f) : baseLoc[2] ?? 0) + (baseDloc[2] ?? 0);
-        // Blender Z-up -> glTF Y-up: (x, z, -y)
-        values[i * 3] = bx;
-        values[i * 3 + 1] = bz;
-        values[i * 3 + 2] = -by;
-      }
-      channels.push({
-        targetType: 'object',
-        targetObjectAddress: obj.address,
-        targetName: obj.name,
-        property: 'translation',
-        times,
-        values,
-        interpolation: activeLoc.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR',
-      });
-    }
+        const sx = (scaleCurves[0] ? evaluateFCurveAtFrame(scaleCurves[0], f) : baseScale[0] ?? 1) * safeDscale[0];
+        const sy = (scaleCurves[1] ? evaluateFCurveAtFrame(scaleCurves[1], f) : baseScale[1] ?? 1) * safeDscale[1];
+        const sz = (scaleCurves[2] ? evaluateFCurveAtFrame(scaleCurves[2], f) : baseScale[2] ?? 1) * safeDscale[2];
 
-    // Emit Object rotation channel (quaternion or euler)
-    const activeQuat = rotQuatCurves.filter((c): c is ParsedFCurve => Boolean(c));
-    const activeEul = rotEulCurves.filter((c): c is ParsedFCurve => Boolean(c));
-    if (activeQuat.length > 0 || activeEul.length > 0) {
-      const useQuat = activeQuat.length > 0;
-      const src = useQuat ? activeQuat : activeEul;
-      const frames = buildSampleFrames(src);
-      const startF = frames[0] ?? 0;
-      const times = new Float32Array(frames.length);
-      const values = new Float32Array(frames.length * 4);
-      for (let i = 0; i < frames.length; i++) {
-        const f = frames[i];
-        times[i] = Math.max(0, (f - startF) / fps);
         let qB: Quat;
         if (useQuat) {
-          // Blender quaternion order: [w, x, y, z] -> our Quat [x, y, z, w]
           const w = rotQuatCurves[0] ? evaluateFCurveAtFrame(rotQuatCurves[0], f) : baseQuat[0] ?? 1;
           const x = rotQuatCurves[1] ? evaluateFCurveAtFrame(rotQuatCurves[1], f) : baseQuat[1] ?? 0;
           const y = rotQuatCurves[2] ? evaluateFCurveAtFrame(rotQuatCurves[2], f) : baseQuat[2] ?? 0;
@@ -491,52 +498,135 @@ export function extractAnimations(
           const rz = rotEulCurves[2] ? evaluateFCurveAtFrame(rotEulCurves[2], f) : baseRot[2] ?? 0;
           qB = eulerToQuat(rx, ry, rz, rotMode > 0 ? rotMode : 1);
         }
-        let qG = blenderQuatToGltf(qB);
-        if (isCameraOrLight) {
-          qG = normalizeQuat(quatMultiply(qG, QUAT_BLENDER_TO_GLTF));
-        }
-        values[i * 4] = qG[0];
-        values[i * 4 + 1] = qG[1];
-        values[i * 4 + 2] = qG[2];
-        values[i * 4 + 3] = qG[3];
-      }
-      channels.push({
-        targetType: 'object',
-        targetObjectAddress: obj.address,
-        targetName: obj.name,
-        property: 'rotation',
-        times,
-        values,
-        interpolation: src.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR',
-      });
-    }
 
-    // Emit Object scale channel
-    const activeScale = scaleCurves.filter((c): c is ParsedFCurve => Boolean(c));
-    if (activeScale.length > 0) {
-      const frames = buildSampleFrames(activeScale);
-      const startF = frames[0] ?? 0;
-      const times = new Float32Array(frames.length);
-      const values = new Float32Array(frames.length * 3);
-      for (let i = 0; i < frames.length; i++) {
-        const f = frames[i];
-        times[i] = Math.max(0, (f - startF) / fps);
-        const sx = (scaleCurves[0] ? evaluateFCurveAtFrame(scaleCurves[0], f) : baseScale[0] ?? 1) * (baseDscale[0] ?? 1);
-        const sy = (scaleCurves[1] ? evaluateFCurveAtFrame(scaleCurves[1], f) : baseScale[1] ?? 1) * (baseDscale[1] ?? 1);
-        const sz = (scaleCurves[2] ? evaluateFCurveAtFrame(scaleCurves[2], f) : baseScale[2] ?? 1) * (baseDscale[2] ?? 1);
-        values[i * 3] = sx;
-        values[i * 3 + 1] = sz;
-        values[i * 3 + 2] = sy;
+        const localB = mat4Multiply(obj.parentInvBlender, composeTRS([bx, by, bz], qB, [sx, sy, sz]));
+        const localG = isCameraOrLight
+          ? blenderCameraOrLightMatrixToGltf(localB)
+          : blenderMatrixToGltf(localB);
+        const trs = tryDecomposeTRS(localG);
+        if (trs) {
+          tVals[i * 3] = trs.translation[0];
+          tVals[i * 3 + 1] = trs.translation[1];
+          tVals[i * 3 + 2] = trs.translation[2];
+          rVals[i * 4] = trs.rotation[0];
+          rVals[i * 4 + 1] = trs.rotation[1];
+          rVals[i * 4 + 2] = trs.rotation[2];
+          rVals[i * 4 + 3] = trs.rotation[3];
+          sVals[i * 3] = trs.scale[0];
+          sVals[i * 3 + 1] = trs.scale[1];
+          sVals[i * 3 + 2] = trs.scale[2];
+        }
       }
-      channels.push({
-        targetType: 'object',
-        targetObjectAddress: obj.address,
-        targetName: obj.name,
-        property: 'scale',
-        times,
-        values,
-        interpolation: activeScale.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR',
-      });
+      const interp = allObjCurves.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR';
+      channels.push(
+        { targetType: 'object', targetObjectAddress: obj.address, targetName: obj.name, property: 'translation', times, values: tVals, interpolation: interp },
+        { targetType: 'object', targetObjectAddress: obj.address, targetName: obj.name, property: 'rotation', times, values: rVals, interpolation: interp },
+        { targetType: 'object', targetObjectAddress: obj.address, targetName: obj.name, property: 'scale', times, values: sVals, interpolation: interp },
+      );
+    } else {
+      // Emit Object translation channel
+      if (activeLoc.length > 0) {
+        const frames = buildSampleFrames(activeLoc);
+        const startF = frames[0] ?? 0;
+        const times = new Float32Array(frames.length);
+        const values = new Float32Array(frames.length * 3);
+        for (let i = 0; i < frames.length; i++) {
+          const f = frames[i];
+          times[i] = Math.max(0, (f - startF) / fps);
+          const bx = (locCurves[0] ? evaluateFCurveAtFrame(locCurves[0], f) : baseLoc[0] ?? 0) + (baseDloc[0] ?? 0);
+          const by = (locCurves[1] ? evaluateFCurveAtFrame(locCurves[1], f) : baseLoc[1] ?? 0) + (baseDloc[1] ?? 0);
+          const bz = (locCurves[2] ? evaluateFCurveAtFrame(locCurves[2], f) : baseLoc[2] ?? 0) + (baseDloc[2] ?? 0);
+          // Blender Z-up -> glTF Y-up: (x, z, -y)
+          values[i * 3] = bx;
+          values[i * 3 + 1] = bz;
+          values[i * 3 + 2] = -by;
+        }
+        channels.push({
+          targetType: 'object',
+          targetObjectAddress: obj.address,
+          targetName: obj.name,
+          property: 'translation',
+          times,
+          values,
+          interpolation: activeLoc.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR',
+        });
+      }
+
+      // Emit Object rotation channel (quaternion or euler)
+      if (activeQuat.length > 0 || activeEul.length > 0) {
+        const useQuat = activeQuat.length > 0;
+        const src = useQuat ? activeQuat : activeEul;
+        const frames = buildSampleFrames(src);
+        const startF = frames[0] ?? 0;
+        const times = new Float32Array(frames.length);
+        const values = new Float32Array(frames.length * 4);
+        for (let i = 0; i < frames.length; i++) {
+          const f = frames[i];
+          times[i] = Math.max(0, (f - startF) / fps);
+          let qB: Quat;
+          if (useQuat) {
+            const w = rotQuatCurves[0] ? evaluateFCurveAtFrame(rotQuatCurves[0], f) : baseQuat[0] ?? 1;
+            const x = rotQuatCurves[1] ? evaluateFCurveAtFrame(rotQuatCurves[1], f) : baseQuat[1] ?? 0;
+            const y = rotQuatCurves[2] ? evaluateFCurveAtFrame(rotQuatCurves[2], f) : baseQuat[2] ?? 0;
+            const z = rotQuatCurves[3] ? evaluateFCurveAtFrame(rotQuatCurves[3], f) : baseQuat[3] ?? 0;
+            qB = normalizeQuat([x, y, z, w]);
+          } else {
+            const rx = rotEulCurves[0] ? evaluateFCurveAtFrame(rotEulCurves[0], f) : baseRot[0] ?? 0;
+            const ry = rotEulCurves[1] ? evaluateFCurveAtFrame(rotEulCurves[1], f) : baseRot[1] ?? 0;
+            const rz = rotEulCurves[2] ? evaluateFCurveAtFrame(rotEulCurves[2], f) : baseRot[2] ?? 0;
+            qB = eulerToQuat(rx, ry, rz, rotMode > 0 ? rotMode : 1);
+          }
+          let qG = blenderQuatToGltf(qB);
+          if (isCameraOrLight) {
+            qG = normalizeQuat(quatMultiply(qG, QUAT_BLENDER_TO_GLTF));
+          }
+          values[i * 4] = qG[0];
+          values[i * 4 + 1] = qG[1];
+          values[i * 4 + 2] = qG[2];
+          values[i * 4 + 3] = qG[3];
+        }
+        channels.push({
+          targetType: 'object',
+          targetObjectAddress: obj.address,
+          targetName: obj.name,
+          property: 'rotation',
+          times,
+          values,
+          interpolation: src.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR',
+        });
+      }
+
+      // Emit Object scale channel
+      if (activeScale.length > 0) {
+        const frames = buildSampleFrames(activeScale);
+        const startF = frames[0] ?? 0;
+        const times = new Float32Array(frames.length);
+        const values = new Float32Array(frames.length * 3);
+        const safeDscale =
+          baseDscale.length === 3 &&
+          (Math.abs(baseDscale[0]) > 1e-8 || Math.abs(baseDscale[1]) > 1e-8 || Math.abs(baseDscale[2]) > 1e-8)
+            ? baseDscale
+            : [1, 1, 1];
+        for (let i = 0; i < frames.length; i++) {
+          const f = frames[i];
+          times[i] = Math.max(0, (f - startF) / fps);
+          const sx = (scaleCurves[0] ? evaluateFCurveAtFrame(scaleCurves[0], f) : baseScale[0] ?? 1) * safeDscale[0];
+          const sy = (scaleCurves[1] ? evaluateFCurveAtFrame(scaleCurves[1], f) : baseScale[1] ?? 1) * safeDscale[1];
+          const sz = (scaleCurves[2] ? evaluateFCurveAtFrame(scaleCurves[2], f) : baseScale[2] ?? 1) * safeDscale[2];
+          values[i * 3] = sx;
+          values[i * 3 + 1] = sz;
+          values[i * 3 + 2] = sy;
+        }
+        channels.push({
+          targetType: 'object',
+          targetObjectAddress: obj.address,
+          targetName: obj.name,
+          property: 'scale',
+          times,
+          values,
+          interpolation: activeScale.every((c) => c.keys.every((k) => k.ipo === 0)) ? 'STEP' : 'LINEAR',
+        });
+      }
     }
 
     // Emit Armature Pose Bone channels

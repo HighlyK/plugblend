@@ -1,4 +1,4 @@
-import { readBlockStruct, readPointerStruct } from './sdna.js';
+import { readPointerStruct } from './sdna.js';
 import type {
   BlendFile,
   BlendImageData,
@@ -22,6 +22,18 @@ const PROCEDURAL_GENERATOR_NODES = new Set([
   'ShaderNodeFresnel',
   'ShaderNodeLayerWeight',
   'ShaderNodeAmbientOcclusion',
+  'ShaderNodeNewGeometry',
+  'ShaderNodeAttribute',
+  'ShaderNodeMixShader',
+  'ShaderNodeAddShader',
+  'ShaderNodeEmission',
+  'ShaderNodeBsdfTransparent',
+  'GeometryNodeInputSceneTime',
+  'ShaderNodeMath',
+  'ShaderNodeVectorMath',
+  'ShaderNodeMapRange',
+  'ShaderNodeValToRGB',
+  'ShaderNodeGroup',
 ]);
 
 function mapSocketType(typeCode: number): ProceduralNodeSocketIR['type'] {
@@ -64,16 +76,20 @@ function readColorBand(
   const posOff = cbDataStruct.fieldMap.get('pos')?.offset ?? 16;
   const le = file.header.endianness === 'little';
   const stops: ColorRampStop[] = [];
+  const { view: cbView, offset: cbBase } = file.source.sliceView(
+    cb.baseOffset + dataField.offset,
+    tot * cbDataStruct.size,
+  );
 
   for (let i = 0; i < tot; i++) {
-    const base = cb.baseOffset + dataField.offset + i * cbDataStruct.size;
+    const base = cbBase + i * cbDataStruct.size;
     stops.push({
-      position: file.view.getFloat32(base + posOff, le),
+      position: cbView.getFloat32(base + posOff, le),
       color: [
-        file.view.getFloat32(base + rOff, le),
-        file.view.getFloat32(base + gOff, le),
-        file.view.getFloat32(base + bOff, le),
-        file.view.getFloat32(base + aOff, le),
+        cbView.getFloat32(base + rOff, le),
+        cbView.getFloat32(base + gOff, le),
+        cbView.getFloat32(base + bOff, le),
+        cbView.getFloat32(base + aOff, le),
       ],
     });
   }
@@ -126,26 +142,34 @@ function readSocketDefault(
   }
 }
 
-/**
- * Serializes a Blender material `bNodeTree` into a clean, JSON-serializable Intermediate Representation (IR)
- * suitable for Three.js TSL `NodeMaterial` or WebGL GLSL procedural shader compilation.
- */
-export function serializeProceduralShaderTree(
+interface RawFlatGraph {
+  nodes: ProceduralNodeIR[];
+  links: ProceduralLinkIR[];
+  outputNodeId: string | null;
+  hasProceduralGenerator: boolean;
+  groupInputNodes: ProceduralNodeIR[];
+  groupOutputNodes: ProceduralNodeIR[];
+}
+
+function serializeTreeInternal(
   file: BlendFile,
-  materialName: string,
   nodeTreeAddr: bigint,
   images: Map<bigint, BlendImageData>,
-  offsetToAddr: Map<number, bigint>,
-  ownerAddress = 0n,
-): ProceduralShaderIR | null {
-  if (nodeTreeAddr === 0n) return null;
+  ownerAddress: bigint,
+  prefix: string,
+  depth: number,
+): RawFlatGraph | null {
+  if (nodeTreeAddr === 0n || depth > 5) return null;
   const nt = readPointerStruct(file, nodeTreeAddr, 'bNodeTree', ownerAddress);
   if (!nt) return null;
   const treeOwner = nt.ownerAddress;
 
   const nodes: ProceduralNodeIR[] = [];
   const nodeIdByAddr = new Map<bigint, string>();
-  const socketNameByAddr = new Map<bigint, string>();
+  const socketIdentByAddr = new Map<bigint, string>();
+  const groupNodeSubtrees = new Map<string, { idPtr: bigint; node: ProceduralNodeIR }>();
+  const groupInputNodes: ProceduralNodeIR[] = [];
+  const groupOutputNodes: ProceduralNodeIR[] = [];
   let outputNodeId: string | null = null;
   let hasProceduralGenerator = false;
 
@@ -153,10 +177,10 @@ export function serializeProceduralShaderTree(
   let counter = 0;
 
   for (const nr of nodeReaders) {
-    const addr = offsetToAddr.get(nr.baseOffset);
+    const addr = nr.blockAddress;
     if (!addr) continue;
 
-    const id = `n${counter++}`;
+    const id = `${prefix}n${counter++}`;
     const idname = nr.string('idname');
     const name = nr.string('name') || idname;
     nodeIdByAddr.set(addr, id);
@@ -171,10 +195,10 @@ export function serializeProceduralShaderTree(
     const readSockets = (field: 'inputs' | 'outputs'): ProceduralNodeSocketIR[] => {
       const list: ProceduralNodeSocketIR[] = [];
       for (const sr of nr.listBase(field, 'bNodeSocket')) {
-        const sAddr = offsetToAddr.get(sr.baseOffset);
+        const sAddr = sr.blockAddress;
         const sName = sr.string('name');
         const sIdent = sr.string('identifier') || sName;
-        if (sAddr) socketNameByAddr.set(sAddr, sIdent);
+        if (sAddr) socketIdentByAddr.set(sAddr, sIdent);
         const stype = sr.int('type', -1);
         list.push({
           name: sName,
@@ -206,6 +230,8 @@ export function serializeProceduralShaderTree(
         nodeIR.imageName = img.name;
         nodeIR.imageAddress = img.address.toString(16);
       }
+    } else if (idname === 'ShaderNodeGroup' && idPtr !== 0n) {
+      groupNodeSubtrees.set(id, { idPtr, node: nodeIR });
     }
 
     const storagePtr = nr.ptr('storage');
@@ -235,12 +261,40 @@ export function serializeProceduralShaderTree(
       const ws = readPointerStruct(file, storagePtr, 'NodeTexWave', treeOwner);
       nodeIR.waveType = ws?.int('wave_type', 0) ?? 0;
       nodeIR.waveProfile = ws?.int('wave_profile', 0) ?? 0;
+    } else if (idname === 'ShaderNodeTexGradient' && storagePtr !== 0n) {
+      const gs = readPointerStruct(file, storagePtr, 'NodeTexGradient', treeOwner);
+      nodeIR.gradientType = gs?.int('gradient_type', 0) ?? 0;
+    } else if (idname === 'ShaderNodeAttribute' && storagePtr !== 0n) {
+      const as = readPointerStruct(file, storagePtr, 'NodeShaderAttribute', treeOwner);
+      nodeIR.attributeName = as?.string('name') ?? '';
+    } else if (idname === 'ShaderNodeUVMap' && storagePtr !== 0n) {
+      const us = readPointerStruct(file, storagePtr, 'NodeShaderUVMap', treeOwner);
+      nodeIR.uvMapName = us?.string('uv_map') ?? '';
+    } else if (idname === 'ShaderNodeMix' && storagePtr !== 0n) {
+      const ms = readPointerStruct(file, storagePtr, 'NodeShaderMix', treeOwner);
+      if (ms) {
+        nodeIR.mixDataType = ms.int('data_type', 0);
+        nodeIR.mixBlendType = ms.int('blend_type', 0);
+        nodeIR.mixClampResult = ms.int('clamp_result', 0) !== 0;
+      }
+    } else if (idname === 'ShaderNodeMapRange') {
+      const mr = storagePtr !== 0n ? readPointerStruct(file, storagePtr, 'NodeMapRange', treeOwner) : null;
+      if (mr) {
+        nodeIR.mapRangeClamp = mr.int('clamp', nodeIR.custom1) !== 0;
+        nodeIR.mapRangeInterpolation = mr.int('interpolation_type', nodeIR.custom2);
+      } else {
+        nodeIR.mapRangeClamp = nodeIR.custom1 !== 0;
+        nodeIR.mapRangeInterpolation = nodeIR.custom2;
+      }
     }
+
+    if (idname === 'NodeGroupInput') groupInputNodes.push(nodeIR);
+    if (idname === 'NodeGroupOutput') groupOutputNodes.push(nodeIR);
 
     nodes.push(nodeIR);
   }
 
-  const links: ProceduralLinkIR[] = [];
+  let links: ProceduralLinkIR[] = [];
   for (const lr of nt.listBase('links', 'bNodeLink')) {
     const fn = lr.ptr('fromnode');
     const fs = lr.ptr('fromsock');
@@ -251,19 +305,157 @@ export function serializeProceduralShaderTree(
     if (!fromNode || !toNode) continue;
     links.push({
       fromNode,
-      fromSocket: socketNameByAddr.get(fs) ?? '',
+      fromSocket: socketIdentByAddr.get(fs) ?? '',
       toNode,
-      toSocket: socketNameByAddr.get(ts) ?? '',
+      toSocket: socketIdentByAddr.get(ts) ?? '',
     });
   }
 
-  void readBlockStruct;
+  // Inline `ShaderNodeGroup` subtrees cleanly so nested Blender shader groups compile natively!
+  if (groupNodeSubtrees.size > 0 && depth < 4) {
+    const groupNodesById = new Set<string>();
+    const extraNodes: ProceduralNodeIR[] = [];
+    const rewrittenLinks: ProceduralLinkIR[] = [];
+
+    // Pre-index outer links into/out of group nodes
+    const incomingToGroup = new Map<string, ProceduralLinkIR>();
+    for (const l of links) {
+      if (groupNodeSubtrees.has(l.toNode)) {
+        incomingToGroup.set(`${l.toNode}:${l.toSocket}`, l);
+      }
+    }
+
+    const groupOutputResolvers = new Map<string, ProceduralLinkIR>();
+
+    for (const [gId, { idPtr, node: gNode }] of groupNodeSubtrees.entries()) {
+      const sub = serializeTreeInternal(file, idPtr, images, 0n, `${gId}_`, depth + 1);
+      if (!sub || sub.nodes.length === 0) continue;
+      groupNodesById.add(gId);
+      if (sub.hasProceduralGenerator) hasProceduralGenerator = true;
+
+      // Map inner GroupInput output socket identifiers -> outer incoming link OR default value
+      const subGroupInIds = new Set(sub.groupInputNodes.map((n) => n.id));
+      const subGroupOutIds = new Set(sub.groupOutputNodes.map((n) => n.id));
+      const subNodesById = new Map(sub.nodes.map((n) => [n.id, n]));
+
+      for (const sn of sub.nodes) {
+        if (!subGroupInIds.has(sn.id) && !subGroupOutIds.has(sn.id)) {
+          extraNodes.push(sn);
+        }
+      }
+
+      // Wire inner links
+      for (const sl of sub.links) {
+        if (subGroupInIds.has(sl.fromNode)) {
+          // Match by identifier or name on outer `gNode.inputs`
+          const giNode = subNodesById.get(sl.fromNode);
+          const giSock = giNode?.outputs.find(
+            (s) => s.identifier === sl.fromSocket || s.name === sl.fromSocket,
+          );
+          const outerSock = gNode.inputs.find(
+            (s) =>
+              s.identifier === sl.fromSocket ||
+              (giSock && (s.name === giSock.name || s.identifier === giSock.identifier)),
+          );
+          const outerLink = outerSock
+            ? incomingToGroup.get(`${gId}:${outerSock.identifier}`) ??
+              incomingToGroup.get(`${gId}:${outerSock.name}`)
+            : undefined;
+          if (outerLink) {
+            rewrittenLinks.push({
+              fromNode: outerLink.fromNode,
+              fromSocket: outerLink.fromSocket,
+              toNode: sl.toNode,
+              toSocket: sl.toSocket,
+            });
+          } else if (outerSock && outerSock.defaultValue !== null) {
+            // Propagate group input default value onto target inner node socket
+            const dstNode = subNodesById.get(sl.toNode);
+            const dstSock = dstNode?.inputs.find(
+              (s) => s.identifier === sl.toSocket || s.name === sl.toSocket,
+            );
+            if (dstSock) dstSock.defaultValue = outerSock.defaultValue;
+          }
+          continue;
+        }
+
+        if (subGroupOutIds.has(sl.toNode)) {
+          const goNode = subNodesById.get(sl.toNode);
+          const goSock = goNode?.inputs.find(
+            (s) => s.identifier === sl.toSocket || s.name === sl.toSocket,
+          );
+          const outerOut = gNode.outputs.find(
+            (s) =>
+              s.identifier === sl.toSocket ||
+              (goSock && (s.name === goSock.name || s.identifier === goSock.identifier)),
+          );
+          if (outerOut) {
+            groupOutputResolvers.set(`${gId}:${outerOut.identifier}`, sl);
+            groupOutputResolvers.set(`${gId}:${outerOut.name}`, sl);
+          }
+          continue;
+        }
+
+        rewrittenLinks.push(sl);
+      }
+    }
+
+    // Rewire outer links that came FROM a flattened group node
+    const finalLinks: ProceduralLinkIR[] = [];
+    for (const l of links) {
+      if (groupNodesById.has(l.toNode)) continue; // already wired into inner subtree
+      if (groupNodesById.has(l.fromNode)) {
+        const innerSrc = groupOutputResolvers.get(`${l.fromNode}:${l.fromSocket}`);
+        if (innerSrc) {
+          finalLinks.push({
+            fromNode: innerSrc.fromNode,
+            fromSocket: innerSrc.fromSocket,
+            toNode: l.toNode,
+            toSocket: l.toSocket,
+          });
+        }
+        continue;
+      }
+      finalLinks.push(l);
+    }
+    finalLinks.push(...rewrittenLinks);
+
+    const keptNodes = nodes.filter((n) => !groupNodesById.has(n.id));
+    keptNodes.push(...extraNodes);
+    nodes.length = 0;
+    nodes.push(...keptNodes);
+    links = finalLinks;
+  }
+
+  return {
+    nodes,
+    links,
+    outputNodeId,
+    hasProceduralGenerator,
+    groupInputNodes,
+    groupOutputNodes,
+  };
+}
+
+/**
+ * Serializes a Blender material `bNodeTree` (recursively flattening `ShaderNodeGroup` subtrees)
+ * into a clean, JSON-serializable Intermediate Representation (IR) for WebGL GLSL or WebGPU TSL.
+ */
+export function serializeProceduralShaderTree(
+  file: BlendFile,
+  materialName: string,
+  nodeTreeAddr: bigint,
+  images: Map<bigint, BlendImageData>,
+  ownerAddress = 0n,
+): ProceduralShaderIR | null {
+  const flat = serializeTreeInternal(file, nodeTreeAddr, images, ownerAddress, '', 0);
+  if (!flat || flat.nodes.length === 0) return null;
 
   return {
     materialName,
-    isProcedural: hasProceduralGenerator,
-    outputNodeId,
-    nodes,
-    links,
+    isProcedural: flat.hasProceduralGenerator,
+    outputNodeId: flat.outputNodeId,
+    nodes: flat.nodes,
+    links: flat.links,
   };
 }

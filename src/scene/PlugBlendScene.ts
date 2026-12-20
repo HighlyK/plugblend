@@ -344,6 +344,13 @@ export class PlugBlendScene {
           pauseWhenOffscreen: s.pauseWhenOffscreen,
           renderMode: s.renderMode,
         });
+        const sm = this.builtScene?.streamingManager;
+        if (sm) {
+          sm.setShadowsEnabled(this.features.isEnabled('shadows') && s.shadowQuality !== 'off');
+          if (!s.lazyLoad && !s.frustumStreaming) {
+            sm.hydrateAll(s);
+          }
+        }
         this.events.emit('performance', s);
         this.requestRender();
       },
@@ -572,10 +579,11 @@ export class PlugBlendScene {
   /** Finds a loaded Three.js material by exact or case-insensitive Blender material name. */
   getMaterial(name: string): THREE.Material | null {
     if (!this.builtScene) return null;
-    const exact = this.builtScene.materialsByName.get(name);
+    const allMats = this.builtScene.materialBuilder.getBuiltMaterials();
+    const exact = allMats.get(name) ?? this.builtScene.materialsByName.get(name);
     if (exact) return exact;
     const lower = name.toLowerCase();
-    for (const [k, v] of this.builtScene.materialsByName.entries()) {
+    for (const [k, v] of allMats.entries()) {
       if (k.toLowerCase() === lower) return v;
     }
     return null;
@@ -583,7 +591,7 @@ export class PlugBlendScene {
 
   /** Returns all deduplicated Three.js materials built from the active `.blend` scene. */
   getMaterials(): Map<string, THREE.Material> {
-    return this.builtScene ? new Map(this.builtScene.materialsByName) : new Map();
+    return this.builtScene ? this.builtScene.materialBuilder.getBuiltMaterials() : new Map();
   }
 
   /**
@@ -679,7 +687,11 @@ export class PlugBlendScene {
 
   /** Frames the active scene (or a specific object) using the orbit camera. */
   frameScene(target?: THREE.Object3D): THREE.Box3 {
-    const box = this.orbitController.frameObject(target ?? this.modelRoot);
+    const extraBox = new THREE.Box3();
+    if (!target || target === this.modelRoot || target === this.builtScene?.root) {
+      this.builtScene?.streamingManager?.expandBounds(extraBox);
+    }
+    const box = this.orbitController.frameObject(target ?? this.modelRoot, extraBox);
     this.requestRender();
     return box;
   }
@@ -920,7 +932,22 @@ export class PlugBlendScene {
       autoInstanceThreshold: perf.autoInstanceThreshold,
       proceduralShaderTarget: this.proceduralShaderTarget,
       maxAnisotropy: Math.min(8, this.renderer.capabilities.getMaxAnisotropy() || 4),
+      maxTextureSize: perf.maxTextureSize,
       castShadows: shadowsActive,
+      lazyLoad: perf.lazyLoad,
+      frustumStreaming: perf.frustumStreaming,
+      lodBias: perf.lodBias,
+      maxTriangles: perf.maxTriangles,
+      uploadBudgetMs: perf.uploadBudgetMs,
+      onMeshHydrated: (mesh) => {
+        this.originalMaterials.set(mesh, mesh.material);
+        if (this.shadingMode !== 'pbr') {
+          if (this.shadingMode === 'clay') mesh.material = this.clayMaterial;
+          else if (this.shadingMode === 'normals') mesh.material = this.normalMaterial;
+          else if (this.shadingMode === 'wireframe') this.setWireframeFlag(mesh.material, true);
+        }
+      },
+      onRequestRender: () => this.requestRender(),
       extensions: this.extensions,
     });
 
@@ -952,7 +979,7 @@ export class PlugBlendScene {
     this.animationController = new AnimationController(built.root, built.animations);
     this.animationController.enabled = this.features.isEnabled('animations');
     if (built.animations.length > 0 && this.features.isEnabled('animations')) {
-      this.animationController.play(0, { loop: THREE.LoopRepeat });
+      this.animationController.playAll({ loop: THREE.LoopRepeat });
     }
 
     this.constraintSolver = new ConstraintSolver(
@@ -1006,10 +1033,24 @@ export class PlugBlendScene {
     this.postProcessing.setSize(w, h, this.performance.getPixelRatio());
     this.postProcessing.enabled = this.features.isEnabled('postProcessing');
 
-    // Auto-frame bounding box with orbit camera for polished out-of-the-box framing
+    // Auto-frame bounding box with orbit camera (matching Blender's active camera composition when available!)
     if (this.autoFrame) {
       this.setCamera('orbit');
-      this.frameScene(built.root);
+      const fullBounds = new THREE.Box3().setFromObject(built.root);
+      built.streamingManager?.expandBounds(fullBounds);
+      if (built.activeBlendCamera) {
+        this.orbitController.alignToCamera(built.activeBlendCamera, fullBounds);
+      } else {
+        this.orbitController.frameObject(built.root, fullBounds);
+      }
+    }
+
+    // Kick initial frustum-visible streaming batch right away so hero objects appear immediately
+    if (built.streamingManager) {
+      built.streamingManager.update(this.activeCamera, perf);
+      this.performance.setStreamingStats(built.streamingManager.getStats());
+    } else {
+      this.performance.setStreamingStats(null);
     }
 
     // Re-apply shading mode if non-PBR
@@ -1052,6 +1093,8 @@ export class PlugBlendScene {
     this.postProcessing?.dispose();
     this.postProcessing = null;
 
+    this.builtScene?.streamingManager?.dispose();
+    this.performance.setStreamingStats(null);
     while (this.modelRoot.children.length > 0) {
       this.modelRoot.remove(this.modelRoot.children[0]);
     }
@@ -1132,8 +1175,9 @@ export class PlugBlendScene {
       if (orig !== undefined) light.intensity = lightingOn ? orig : 0;
     }
 
-    // 2. Studio fallback rig: active when lighting is enabled AND (worldMode === 'studio' OR 0 Blender lights)
-    this.studioRig.group.visible = lightingOn && (this.worldMode === 'studio' || !hasSceneLights);
+    // 2. Studio fallback rig: only add Studio 3-point lights when the .blend has NO lights of its own!
+    //    (Stacking Studio lights on top of Blender scene lights overexposes interiors like Cube Diorama.)
+    this.studioRig.group.visible = lightingOn && !hasSceneLights;
 
     // 3. Environment & Background
     this.worldTracker.disposeAll();
@@ -1166,12 +1210,13 @@ export class PlugBlendScene {
     } else {
       this.scene.background = this.studioBg.clone();
       this.scene.environment = this.studioRig.envTexture;
-      this.scene.environmentIntensity = DEFAULT_ENVIRONMENT_INTENSITY;
+      this.scene.environmentIntensity = hasSceneLights ? 0.22 : DEFAULT_ENVIRONMENT_INTENSITY;
     }
   }
 
   private fitStudioShadowFrustum(): void {
     const box = new THREE.Box3().setFromObject(this.modelRoot);
+    this.builtScene?.streamingManager?.expandBounds(box);
     if (box.isEmpty()) return;
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
@@ -1228,7 +1273,8 @@ export class PlugBlendScene {
     }
 
     if (this.features.isEnabled('physics') && this.physicsController) {
-      this.physicsController.update(delta);
+      const animTime = this.animationController?.currentTime;
+      this.physicsController.update(delta, animTime);
     }
 
     if (this.rigRuntimes.length > 0 && this.features.isEnabled('animations')) {
@@ -1239,6 +1285,35 @@ export class PlugBlendScene {
 
     if (this.constraintSolver) {
       this.constraintSolver.update();
+    }
+
+    // Update live SceneTime procedural shader uniforms (`uBlendTime` / `uBlendFrame`)
+    if (this.builtScene) {
+      const fps = this.builtScene.sceneDescriptor.timeline.effectiveFps || 24;
+      const animSec =
+        this.animationController && this.animationController.clips.length > 0
+          ? this.animationController.currentTime
+          : elapsed;
+      const frameVal = 1 + animSec * fps;
+      for (const mat of this.builtScene.materialBuilder.getBuiltMaterials().values()) {
+        const u = mat.userData?.plugblendUniforms as
+          | { uBlendTime: { value: number }; uBlendFrame: { value: number } }
+          | undefined;
+        if (u) {
+          u.uBlendTime.value = animSec;
+          u.uBlendFrame.value = frameVal;
+        }
+      }
+
+      // Run view-dependent frustum streaming & LOD updates before draw!
+      if (this.builtScene.streamingManager) {
+        const perf = this.performance.getSettings();
+        const hydratedNew = this.builtScene.streamingManager.update(this.activeCamera, perf);
+        this.performance.setStreamingStats(this.builtScene.streamingManager.getStats());
+        if (hydratedNew) {
+          this.requestRender();
+        }
+      }
     }
 
     if (this.postProcessing && this.postProcessing.enabled && this.features.isEnabled('postProcessing')) {

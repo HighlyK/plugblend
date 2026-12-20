@@ -7,8 +7,12 @@ examples/*/dist/
 *.tsbuildinfo
 *.tgz
 
-# Oversized local fixture (>100MB GitHub limit without LFS); scene.blend (18MB) is tracked
+# Oversized & local demo test fixtures (>100MB GitHub limit without LFS); scene.blend (18MB) is tracked
 fixtures/test.blend
+blender-3.3-splash.blend
+blender-5.3-splash.blend
+cloth_tear_space_fabric.blend
+cube_diorama.blend
 
 # Caches & logs
 .vite/
