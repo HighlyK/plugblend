@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Load native Blender (<code>.blend</code>) files directly in the browser, Three.js, and Vite.</strong><br/>
-  No GLB export step. No Blender binary on the server. Just drop in your <code>.blend</code> file.
+  <strong>A JavaScript/TypeScript library &amp; framework for loading and rendering native Blender (<code>.blend</code>) files directly in websites.</strong><br/>
+  Build interactive 3D websites and cinematic scroll-driven web experiences straight from Blender — zero GLB export, zero Blender binary.
 </p>
 
 <p align="center">

@@ -1,6 +1,6 @@
 # PlugBlend (`plugblend`)
 
-> Plug native `.blend` files directly into the web. Zero GLB conversion.
+> A JavaScript/TypeScript library and framework for loading and rendering native Blender (`.blend`) files directly in websites — built for 3D websites and cinematic web experiences with zero GLB conversion.
 
 PlugBlend is a pure-TypeScript 3D web library that parses native Blender (`.blend`) binary files directly in the browser (via Web Workers and zero-copy Transferable `ArrayBuffer`s) or in Node.js — with zero `.glb`/`.gltf` conversion, zero `GLTFLoader`, and zero local Blender binaries.
 

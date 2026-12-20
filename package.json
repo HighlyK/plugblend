@@ -1,7 +1,7 @@
 {
   "name": "plugblend",
   "version": "1.0.1",
-  "description": "Load and render native Blender (.blend) files directly in the browser, Three.js, and Vite — zero GLB conversion.",
+  "description": "A library and framework for loading and rendering native Blender (.blend) files directly in websites — built for 3D websites and cinematic web experiences with zero GLB conversion.",
   "author": "BhoneMinThantZ <opmiraku@gmail.com>",
   "homepage": "https://highlyk.github.io/plugblend/",
   "repository": {
@@ -25,6 +25,10 @@
     "webgl",
     "webgpu",
     "3d-viewer",
+    "3d-website",
+    "cinematic-web",
+    "scroll-animation",
+    "creative-coding",
     "zero-glb",
     "sdna",
     "web-worker",
