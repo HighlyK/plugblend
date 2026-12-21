@@ -9,9 +9,12 @@ import { evaluateGeometryNodesGraph } from './geonodes.js';
 import { readBlockStruct, readPointerStruct, resolveBlock, type StructReader } from './sdna.js';
 import type {
   BlendFile,
+  BlendMaterialData,
   BlendObjectData,
+  BlendTimelineInfo,
   BlendWarning,
   GeoNodesInstanceBatch,
+  ParsedGeoNodesProgram,
   RawMeshData,
 } from '../core/types.js';
 import type { EditableMeshGeometry, EditableMeshPolygon } from '../extensions/ModifierEvaluator.js';
@@ -1430,26 +1433,35 @@ export function evaluateObjectModifiers(
   objects: Map<bigint, BlendObjectData>,
   warnings: BlendWarning[],
   extensions: PlugBlendExtensionRegistry = defaultExtensionRegistry,
+  materialsMap?: Map<bigint, BlendMaterialData>,
+  rawMeshesMap?: Map<bigint, RawMeshData>,
+  timeline?: BlendTimelineInfo,
 ): {
   mesh: RawMeshData;
   modified: boolean;
   evaluatedCount: number;
   geoNodesBatches: GeoNodesInstanceBatch[];
+  geoNodesPrograms: ParsedGeoNodesProgram[];
 } {
   const obBlock = resolveBlock(file, obj.address, obj.address);
-  if (!obBlock) return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [] };
+  if (!obBlock) {
+    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [], geoNodesPrograms: [] };
+  }
   const obReader = readBlockStruct(file, obBlock);
-  if (!obReader) return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [] };
+  if (!obReader) {
+    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [], geoNodesPrograms: [] };
+  }
 
   const modReaders = obReader.listBase('modifiers');
   if (modReaders.length === 0) {
-    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [] };
+    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [], geoNodesPrograms: [] };
   }
 
   let current = baseMesh;
   let modified = false;
   let evaluatedCount = 0;
   const geoNodesBatches: GeoNodesInstanceBatch[] = [];
+  const geoNodesPrograms: ParsedGeoNodesProgram[] = [];
 
   for (let i = 0; i < modReaders.length; i++) {
     const mr = modReaders[i];
@@ -1582,7 +1594,34 @@ export function evaluateObjectModifiers(
         }
         if (handledByGeoHook) break;
 
-        const gnResult = evaluateGeometryNodesGraph(file, mr, current, obj, objects);
+        // Peek for a trailing BevelModifierData so capped procedural meshes (e.g. Pudding) smoothly round their rims!
+        let postBevel: { width: number; segments: number } | null = null;
+        let consumedNextBevel = false;
+        if (i + 1 < modReaders.length && modReaders[i + 1].struct.name === 'BevelModifierData') {
+          const bMod = modReaders[i + 1];
+          const bMd = bMod.sub('modifier') ?? bMod;
+          const bMode = bMd.int('mode', 3);
+          if ((bMode & 1) !== 0 || (bMode & 2) !== 0) {
+            const bw = bMod.float('value', 0);
+            const bSeg = bMod.int('res', 1);
+            if (bw > 1e-4 && bSeg >= 1) {
+              postBevel = { width: bw, segments: bSeg };
+              consumedNextBevel = true;
+            }
+          }
+        }
+
+        const gnResult = evaluateGeometryNodesGraph(
+          file,
+          mr,
+          current,
+          obj,
+          objects,
+          materialsMap,
+          rawMeshesMap,
+          timeline,
+          postBevel,
+        );
         if (gnResult.evaluated) {
           if (gnResult.mesh) {
             current = gnResult.mesh;
@@ -1591,8 +1630,17 @@ export function evaluateObjectModifiers(
           if (gnResult.batches.length > 0) {
             geoNodesBatches.push(...gnResult.batches);
           }
+          if (gnResult.program) {
+            geoNodesPrograms.push(gnResult.program);
+          }
           evaluatedCount++;
           if (modInfo) modInfo.evaluated = true;
+          if (consumedNextBevel) {
+            const nextModInfo = obj.modifiers[i + 1];
+            if (nextModInfo) nextModInfo.evaluated = true;
+            evaluatedCount++;
+            i++; // Skip the consumed BevelModifierData
+          }
         } else {
           warnings.push({
             code: 'UNAPPLIED_MODIFIER',
@@ -1617,5 +1665,5 @@ export function evaluateObjectModifiers(
     }
   }
 
-  return { mesh: current, modified, evaluatedCount, geoNodesBatches };
+  return { mesh: current, modified, evaluatedCount, geoNodesBatches, geoNodesPrograms };
 }

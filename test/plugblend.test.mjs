@@ -12,6 +12,7 @@ import {
   decompressBlend,
   decompressBlendAsync,
   detectBlendCompression,
+  GeoNodesVM,
   parseBlend,
   parseZstdSeekTable,
   PlugBlendCompressionError,
@@ -724,5 +725,79 @@ test('9. Pure-TS TIFF decoder, MeshSimplifier / LOD, Frustum Streaming & Complex
     assert.ok(parsed33.stats.evaluatedModifierCount >= 150, 'Expected SimpleDeform + ParticleSystem + Displace + Array evaluated');
     assert.ok(parsed33.stats.geoNodesInstanceCount >= 40_000, 'Expected 40K+ scattered particle instances');
     assert.equal(parsed33.warnings.length, 0, 'Expected zero warnings on blender-3.3-splash.blend');
+  }
+});
+
+test('10. Geometry Nodes VM: Repeat Zone Blooming Rose & Simulation Zone Jiggly Pudding Physics', async () => {
+  const flowerPath = path.join(repoRoot, 'repeat_zone_flower_by_MiRA.blend');
+  if (fs.existsSync(flowerPath)) {
+    const parsedFlower = await parseBlend(fs.readFileSync(flowerPath));
+    assert.equal(parsedFlower.header.version, '400');
+    assert.equal(parsedFlower.warnings.length, 0, 'Expected zero warnings on repeat_zone_flower_by_MiRA.blend');
+    assert.ok(parsedFlower.stats.triangleCount >= 12_000, 'Expected 48 sculpted rose petals (12,480 tris)');
+    const sc = parsedFlower.scenes[parsedFlower.activeSceneIndex];
+    assert.equal(sc.geoNodesPrograms.length, 1, 'Expected executable GeoNodes program for Rose');
+    const prog = sc.geoNodesPrograms[0];
+    assert.equal(prog.hasRepeatZone, true);
+    assert.equal(prog.hasSceneTime, true);
+    assert.equal(Object.keys(prog.trees).length, 7);
+
+    // Verify genuine blooming animation from frame 1 (bud) -> frame 125 (full bloom)
+    const vm = new GeoNodesVM(prog);
+    const f1 = vm.evaluate({ frame: 1, seconds: 1 / 24 });
+    const f125 = vm.evaluate({ frame: 125, seconds: 125 / 24 });
+    assert.equal(f1.unsupportedOps, 0);
+    assert.equal(f125.unsupportedOps, 0);
+    const spanX = (pos) => {
+      let mn = Infinity, mx = -Infinity;
+      for (let i = 0; i < pos.length; i += 3) {
+        if (pos[i] < mn) mn = pos[i];
+        if (pos[i] > mx) mx = pos[i];
+      }
+      return mx - mn;
+    };
+    const budWidth = spanX(f1.realizedMesh.positionsBlender);
+    const bloomWidth = spanX(f125.realizedMesh.positionsBlender);
+    assert.ok(budWidth > 0.3 && budWidth < 0.55, `Expected tight bud width ~0.40m, got ${budWidth.toFixed(3)}`);
+    assert.ok(bloomWidth > 1.1 && bloomWidth > budWidth * 2.5, `Expected full bloom >2.5x bud width, got ${bloomWidth.toFixed(3)}`);
+    assert.ok(f125.realizedMesh.loopUVsBlender && f125.realizedMesh.loopUVsBlender.length > 0, 'Expected uv_map preserved');
+    assert.ok(f125.realizedMesh.loopVec3Attrs?.uv_map, 'Expected corner uv_map attribute');
+  }
+
+  const puddingPath = path.join(repoRoot, 'jiggly_pudding.blend');
+  if (fs.existsSync(puddingPath)) {
+    const parsedPudding = await parseBlend(fs.readFileSync(puddingPath));
+    assert.equal(parsedPudding.header.version, '306');
+    assert.equal(parsedPudding.warnings.length, 0, 'Expected zero warnings on jiggly_pudding.blend (GeoNodes + Bevel)');
+    const sc = parsedPudding.scenes[parsedPudding.activeSceneIndex];
+    assert.equal(sc.geoNodesPrograms.length, 1, 'Expected executable Simulation Zone program for Pudding');
+    const prog = sc.geoNodesPrograms[0];
+    assert.equal(prog.hasSimulationZone, true);
+    assert.equal(prog.outputAttributeMap.Output_3, 'height');
+    assert.ok(prog.referencedObjectNames.includes('Empty'));
+    assert.ok(prog.postBevel && prog.postBevel.width > 0.1, 'Expected trailing Bevel captured onto GeoNodes program');
+
+    // Verify Simulation Zone physics: rest -> launch toward Empty -> overshoot & shear wobble -> settle
+    const vm = new GeoNodesVM(prog);
+    const s0 = vm.evaluate({ frame: 0, seconds: 0, dt: 1 / 30, stepSimulation: false });
+    assert.equal(s0.unsupportedOps, 0);
+    assert.equal(s0.parts.length, 2, 'Expected separate Pudding mesh + local-space Plate instance');
+    const hAttr = s0.parts[0].rawMesh.pointFloatAttrs?.height;
+    assert.ok(hAttr && hAttr.length > 100, 'Expected captured "height" float attribute on Pudding');
+    let s10;
+    for (let step = 1; step <= 10; step++) {
+      s10 = vm.evaluate({ frame: step, seconds: step / 30, dt: 1 / 30, stepSimulation: true });
+    }
+    const pos10 = s10.parts[0].rawMesh.positionsBlender;
+    const h10 = s10.parts[0].rawMesh.pointFloatAttrs.height;
+    let botX = 0, botC = 0, topX = 0, topC = 0;
+    for (let i = 0; i < h10.length; i++) {
+      if (h10[i] < 0.05) { botX += pos10[i * 3]; botC++; }
+      if (h10[i] > 0.95) { topX += pos10[i * 3]; topC++; }
+    }
+    botX /= Math.max(1, botC);
+    topX /= Math.max(1, topC);
+    assert.ok(botX < -2.0, `Expected Pudding base moving toward Empty (-5.7), got ${botX.toFixed(2)}`);
+    assert.ok(Math.abs(topX - botX) > 0.8, `Expected live gelatinous shear wobble between top & base, got delta=${(topX - botX).toFixed(2)}`);
   }
 });

@@ -9,6 +9,11 @@ export {
   findObjectByBlendName,
   samplePolyline,
 } from './ConstraintSolver.js';
+export {
+  GeoNodesController,
+  yUpMatrixToBlender,
+  type GeoNodesControllerOptions,
+} from './GeoNodesController.js';
 export { OrbitController } from './OrbitController.js';
 export { PhysicsController } from './PhysicsController.js';
 export { ResizeController, type ResizeControllerOptions } from './ResizeController.js';

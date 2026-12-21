@@ -14,10 +14,15 @@ import {
 } from '../utils/math.js';
 import { readPointerStruct, type StructReader } from './sdna.js';
 import { extractIdCustomProperties } from './properties.js';
+import { extractGeoNodesProgram } from './geonodes-ir.js';
+import { GeoNodesVM } from './geonodes-vm.js';
 import type {
   BlendFile,
+  BlendMaterialData,
   BlendObjectData,
+  BlendTimelineInfo,
   GeoNodesInstanceBatch,
+  ParsedGeoNodesProgram,
   RawMeshData,
 } from '../core/types.js';
 
@@ -64,6 +69,7 @@ interface PointSample {
 export interface GeoNodesEvalResult {
   mesh: RawMeshData | null;
   batches: GeoNodesInstanceBatch[];
+  program: ParsedGeoNodesProgram | null;
   evaluated: boolean;
 }
 
@@ -665,12 +671,67 @@ export function evaluateGeometryNodesGraph(
   sourceMesh: RawMeshData,
   sourceObj: BlendObjectData,
   objects: Map<bigint, BlendObjectData>,
+  materialsMap?: Map<bigint, BlendMaterialData>,
+  rawMeshesMap?: Map<bigint, RawMeshData>,
+  timeline?: BlendTimelineInfo,
+  postBevel?: { width: number; segments: number } | null,
 ): GeoNodesEvalResult {
   const ngAddr = mod.ptr('node_group');
-  if (ngAddr === 0n) return { mesh: null, batches: [], evaluated: false };
+  if (ngAddr === 0n) return { mesh: null, batches: [], program: null, evaluated: false };
+
+  // 0. Try full Geometry Nodes VM first (supports Repeat Zones, Simulation Zones, SceneTime,
+  //    nested GeometryNodeGroups, Curves/CurveToMesh, Fields, CaptureAttribute, StoreNamedAttribute)
+  if (materialsMap && rawMeshesMap) {
+    try {
+      const program = extractGeoNodesProgram(
+        file,
+        mod,
+        sourceObj,
+        sourceMesh,
+        objects,
+        materialsMap,
+        rawMeshesMap,
+      );
+      if (program) {
+        if (postBevel) program.postBevel = postBevel;
+        // Check whether this graph actually uses nodes handled by the full VM cleanly
+        const matAddrByName = new Map<string, bigint>();
+        for (const [addr, mat] of materialsMap.entries()) {
+          if (mat.name) matAddrByName.set(mat.name, addr);
+        }
+        const fps = timeline?.effectiveFps || 24;
+        const initFrame = timeline?.currentFrame ?? 1;
+        const vm = new GeoNodesVM(program);
+        const vmOut = vm.evaluate({
+          frame: initFrame,
+          seconds: initFrame / fps,
+          dt: 1 / fps,
+          stepSimulation: false, // Frame 0 rest state at parse time; runtime steps live!
+          materialAddrByName: matAddrByName,
+        });
+        if (vmOut.supportedOps > 0 && vmOut.unsupportedOps === 0 && vmOut.realizedMesh.totPoly > 0) {
+          return {
+            mesh: {
+              ...vmOut.realizedMesh,
+              address: sourceMesh.address,
+              keyAddress: sourceMesh.keyAddress,
+            },
+            batches: [],
+            program:
+              program.hasSceneTime || program.hasSimulationZone || program.hasRepeatZone
+                ? program
+                : null,
+            evaluated: true,
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to legacy scatter / static DAG evaluator
+    }
+  }
 
   const tree = parseGNTree(file, ngAddr, mod.ownerAddress);
-  if (!tree) return { mesh: null, batches: [], evaluated: false };
+  if (!tree) return { mesh: null, batches: [], program: null, evaluated: false };
 
   // Never overwrite complex experimental simulation / cloth dynamics / hair graphs with empty fallback
   for (const n of tree.nodes.values()) {
@@ -680,8 +741,8 @@ export function evaluateGeometryNodesGraph(
       n.idname === 'NodeClosureInput' ||
       n.idname === 'GeometryNodeRepeatInput'
     ) {
-      // Simulation / Closure / Repeat zones require live simulation (handled by runtime physics/fallback)
-      return { mesh: null, batches: [], evaluated: false };
+      // Unsupported Simulation / Closure / Repeat zones fall back safely to baked base mesh
+      return { mesh: null, batches: [], program: null, evaluated: false };
     }
   }
 
@@ -1162,6 +1223,7 @@ export function evaluateGeometryNodesGraph(
   return {
     mesh: outputMesh,
     batches,
+    program: null,
     evaluated: outputMesh !== null || batches.length > 0,
   };
 }

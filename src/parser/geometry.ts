@@ -1103,8 +1103,12 @@ export function buildMeshFromRaw(
     const outMorphs = shapeKeyDeltasGltf.map(() => new Float32Builder(estVerts * 3));
     const customFloatKeys = raw.pointFloatAttrs ? Object.keys(raw.pointFloatAttrs) : [];
     const customVec3Keys = raw.pointVec3Attrs ? Object.keys(raw.pointVec3Attrs) : [];
+    const customLoopFloatKeys = raw.loopFloatAttrs ? Object.keys(raw.loopFloatAttrs) : [];
+    const customLoopVec3Keys = raw.loopVec3Attrs ? Object.keys(raw.loopVec3Attrs) : [];
     const outCustomFloats = customFloatKeys.map(() => new Float32Builder(estVerts));
     const outCustomVec3s = customVec3Keys.map(() => new Float32Builder(estVerts * 3));
+    const outCustomLoopFloats = customLoopFloatKeys.map(() => new Float32Builder(estVerts));
+    const outCustomLoopVec3s = customLoopVec3Keys.map(() => new Float32Builder(estVerts * 3));
     const morphBounds = shapeKeyDeltasGltf.map(() => ({
       min: [Infinity, Infinity, Infinity] as [number, number, number],
       max: [-Infinity, -Infinity, -Infinity] as [number, number, number],
@@ -1150,6 +1154,31 @@ export function buildMeshFromRaw(
               outCol.data[co + 3] !== a
             ) {
               match = false;
+            }
+          }
+          if (match && raw.loopFloatAttrs && customLoopFloatKeys.length > 0) {
+            for (let ci = 0; ci < customLoopFloatKeys.length; ci++) {
+              const srcVal = raw.loopFloatAttrs[customLoopFloatKeys[ci]][loopIdx] ?? 0;
+              if (Math.abs(outCustomLoopFloats[ci].data[existing] - srcVal) > 1e-5) {
+                match = false;
+                break;
+              }
+            }
+          }
+          if (match && raw.loopVec3Attrs && customLoopVec3Keys.length > 0) {
+            for (let ci = 0; ci < customLoopVec3Keys.length; ci++) {
+              const srcArr = raw.loopVec3Attrs[customLoopVec3Keys[ci]];
+              const sx = srcArr[loopIdx * 3] ?? 0;
+              const sy = srcArr[loopIdx * 3 + 1] ?? 0;
+              const sz = srcArr[loopIdx * 3 + 2] ?? 0;
+              const b = outCustomLoopVec3s[ci].data;
+              const dx = b[existing * 3] - sx;
+              const dy = b[existing * 3 + 1] - sy;
+              const dz = b[existing * 3 + 2] - sz;
+              if (dx * dx + dy * dy + dz * dz > 1e-8) {
+                match = false;
+                break;
+              }
             }
           }
           if (match) return existing;
@@ -1214,11 +1243,44 @@ export function buildMeshFromRaw(
       if (raw.pointVec3Attrs && customVec3Keys.length > 0) {
         for (let ci = 0; ci < customVec3Keys.length; ci++) {
           const srcArr = raw.pointVec3Attrs[customVec3Keys[ci]];
-          // Convert Blender Z-up vec3 -> Y-up (x, z, -y)
-          outCustomVec3s[ci].push3(
-            srcArr[vIdx * 3] ?? 0,
-            srcArr[vIdx * 3 + 2] ?? 0,
-            -(srcArr[vIdx * 3 + 1] ?? 0),
+          // Convert Blender Z-up vec3 -> Y-up (x, z, -y) unless it's a UV/color/local attribute
+          const keyLower = customVec3Keys[ci].toLowerCase();
+          if (keyLower.includes('uv') || keyLower.startsWith('__')) {
+            outCustomVec3s[ci].push3(
+              srcArr[vIdx * 3] ?? 0,
+              srcArr[vIdx * 3 + 1] ?? 0,
+              srcArr[vIdx * 3 + 2] ?? 0,
+            );
+          } else {
+            outCustomVec3s[ci].push3(
+              srcArr[vIdx * 3] ?? 0,
+              srcArr[vIdx * 3 + 2] ?? 0,
+              -(srcArr[vIdx * 3 + 1] ?? 0),
+            );
+          }
+        }
+      }
+      if (raw.loopFloatAttrs && customLoopFloatKeys.length > 0) {
+        for (let ci = 0; ci < customLoopFloatKeys.length; ci++) {
+          const srcArr = raw.loopFloatAttrs[customLoopFloatKeys[ci]];
+          const b = outCustomLoopFloats[ci];
+          const n = b.length + 1;
+          if (n > b.data.length) {
+            const next = new Float32Array(Math.max(n, b.data.length * 2));
+            next.set(b.data.subarray(0, b.length));
+            b.data = next;
+          }
+          b.data[b.length] = srcArr[loopIdx] ?? 0;
+          b.length = n;
+        }
+      }
+      if (raw.loopVec3Attrs && customLoopVec3Keys.length > 0) {
+        for (let ci = 0; ci < customLoopVec3Keys.length; ci++) {
+          const srcArr = raw.loopVec3Attrs[customLoopVec3Keys[ci]];
+          outCustomLoopVec3s[ci].push3(
+            srcArr[loopIdx * 3] ?? 0,
+            srcArr[loopIdx * 3 + 1] ?? 0,
+            srcArr[loopIdx * 3 + 2] ?? 0,
           );
         }
       }
@@ -1324,7 +1386,12 @@ export function buildMeshFromRaw(
     }));
 
     let customAttributes: Record<string, { itemSize: number; array: Float32Array }> | undefined;
-    if (customFloatKeys.length > 0 || customVec3Keys.length > 0) {
+    if (
+      customFloatKeys.length > 0 ||
+      customVec3Keys.length > 0 ||
+      customLoopFloatKeys.length > 0 ||
+      customLoopVec3Keys.length > 0
+    ) {
       customAttributes = {};
       for (let ci = 0; ci < customFloatKeys.length; ci++) {
         customAttributes[customFloatKeys[ci]] = {
@@ -1336,6 +1403,18 @@ export function buildMeshFromRaw(
         customAttributes[customVec3Keys[ci]] = {
           itemSize: 3,
           array: outCustomVec3s[ci].toArray(),
+        };
+      }
+      for (let ci = 0; ci < customLoopFloatKeys.length; ci++) {
+        customAttributes[customLoopFloatKeys[ci]] = {
+          itemSize: 1,
+          array: outCustomLoopFloats[ci].toArray(),
+        };
+      }
+      for (let ci = 0; ci < customLoopVec3Keys.length; ci++) {
+        customAttributes[customLoopVec3Keys[ci]] = {
+          itemSize: 3,
+          array: outCustomLoopVec3s[ci].toArray(),
         };
       }
     }

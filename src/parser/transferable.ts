@@ -102,6 +102,31 @@ export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
       batch.matricesYUp = detachCompact(batch.matricesYUp);
       add(batch.matricesYUp);
     }
+    for (const prog of sc.geoNodesPrograms ?? []) {
+      const compactSnap = (snap: typeof prog.baseMesh | null | undefined) => {
+        if (!snap) return;
+        snap.positionsBlender = detachCompact(snap.positionsBlender);
+        snap.loopVerts = detachCompact(snap.loopVerts);
+        snap.polyLoopStarts = detachCompact(snap.polyLoopStarts);
+        snap.polyLoopCounts = detachCompact(snap.polyLoopCounts);
+        snap.polyMatIndex = detachCompact(snap.polyMatIndex);
+        snap.polySmooth = detachCompact(snap.polySmooth);
+        add(snap.positionsBlender);
+        add(snap.loopVerts);
+        add(snap.polyLoopStarts);
+        add(snap.polyLoopCounts);
+        add(snap.polyMatIndex);
+        add(snap.polySmooth);
+        if (snap.loopUVsBlender) {
+          snap.loopUVsBlender = detachCompact(snap.loopUVsBlender);
+          add(snap.loopUVsBlender);
+        }
+      };
+      compactSnap(prog.baseMesh);
+      for (const ref of Object.values(prog.referencedObjects)) {
+        compactSnap(ref.mesh);
+      }
+    }
     for (const cp of sc.curvePaths) {
       cp.pointsYUp = detachCompact(cp.pointsYUp);
       add(cp.pointsYUp);

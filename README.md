@@ -153,9 +153,9 @@ Turn subsystems on or off at init or live at runtime without restarting the rend
 | `lighting` | `true` | Blender lights, studio fallback rig & IBL environment |
 | `shadows` | `true` | Shadow map rendering and mesh cast/receive flags |
 | `postProcessing` | `false` | Blender Compositor (Glare, Color Balance, Lens Distortion) & Camera DoF |
-| `animations` | `true` | `THREE.AnimationMixer` playback (legacy & Blender 4.4–5.0 Slotted Actions) |
+| `animations` | `true` | `THREE.AnimationMixer` playback (legacy & Blender 4.4–5.0 Slotted Actions) & Geometry Nodes `SceneTime` timelines |
 | `scrollSync` | `false` | Scroll-driven animation scrubbing & Blender Curve camera rails |
-| `physics` | `true` | Rigid-body preview & baked `PointCache` playback |
+| `physics` | `true` | Geometry Nodes Simulation Zones, rigid-body preview & baked `PointCache` playback |
 | `orbitControls` | `true` | Damped orbit, pan, and zoom camera interaction |
 | `autoResize` | `true` | Throttled `ResizeObserver` canvas sizing |
 | `debugHUD` | `false` | Live overlay for FPS, frame/render ms, DPR, draw calls, tris & GPU memory |
@@ -195,7 +195,8 @@ PlugBlend resolves Blender structs dynamically from each file's embedded `DNA1` 
 ### Supported
 - **Geometry & Large Files (300 MB+ / 1.7 GB+):** Legacy `MVert`/`MLoop`/`MPoly`, Blender 3.6–4.x `CustomDataLayer` SoA, Blender 5.0–5.3 `AttributeStorage` + per-ID `DATA` scoping, and paged **Seekable Zstd** virtual streaming (`SeekableZstdByteSource` with 64 MB LRU frame cache).
 - **Scene Graph:** Topological world-matrix resolution (`M_parent * M_bone? * parentinv * TRS` even when `obmat` is omitted in Blender 5.2+), Collections, Collection Instances, visibility/render flags, and **Custom Properties** (`ID.properties` → `userData.customProperties`).
-- **Materials & Procedural Shaders:** Principled BSDF (`Base Color`, `Metallic`, `Roughness`, `Normal`, `Emission`, `Transmission`, `IOR`, `Clearcoat`, `Alpha`), `ShaderNodeGroup` unwrapping, Volume-only hiding, and SSA-memoized GLSL shader compilation (`Math` 0..40, `VectorMath` 0..27 incl. `REFRACT`/`WRAP`/`POWER`, `Gradient`, `Noise`/`Voronoi`, `ColorRamp`, `MapRange`, `Mix`/`MixRGB`, `ObjectInfo`, `NewGeometry`, `Attribute`).
+- **Geometry Nodes VM & Physics (`GeoNodesVM` & `GeoNodesController`):** Pure-TS dynamic `DNA1` Geometry Nodes IR extractor + runtime VM executing **Repeat Zones**, live fixed-timestep **Simulation Zones** (with external `ObjectInfo` controllers & `scene.impulseSimulation()`), `SceneTime` animations + `FloatCurve`, `CurveToMesh` sweeps + `Fill Caps` + trailing `BevelModifierData` cap fillets, `MeshGrid`/`MeshCircle`/`MeshCone`/`MeshCylinder`/`MeshLine`, `CaptureAttribute`/`StoreNamedAttribute`/`GroupOutput` custom attributes bridged directly into procedural GLSL shaders, `SampleNearest`/`SampleIndex`, `InstanceOnPoints`, `JoinGeometry`, `SubdivisionSurface`, and recursive `GeometryNodeGroup` calls.
+- **Materials & Procedural Shaders:** Principled BSDF (`Base Color`, `Metallic`, `Roughness`, `Normal`, `Emission`, `Transmission`, `IOR`, `Clearcoat`, `Alpha`), `ShaderNodeGroup` unwrapping, Volume-only hiding, and SSA-memoized GLSL shader compilation (`Math` 0..40, `VectorMath` 0..27 incl. `REFRACT`/`WRAP`/`POWER`, `Gradient`, `Noise` 1D–4D/`Wave`/`Voronoi`, `ColorRamp`, `MapRange`, `Mapping` socket overrides, `Mix`/`MixRGB`, `ObjectInfo`, `NewGeometry.Backfacing` auto-DoubleSide, and generic `ShaderNodeAttribute` bridging for custom GeoNodes attributes like `uv_map` and `height`).
 - **Textures:** Embedded `PackedFile` **PNG, JPEG, WebP, TIFF (pure-TS decoder), HDR, and OpenEXR** decode directly with automatic `maxTextureSize` downscaling.
 - **Cameras & Lights:** Perspective/Orthographic cameras (focal length, sensor fit, clip planes, DoF) + Point, Spot, Sun, and Area (`RectAreaLight`) lights + Blender `AgX`/`ACES 1.3`/`Filmic` color management.
 - **Performance & Runtime:** Off-main-thread Web Worker + zero-copy Transferables, **view-dependent frustum streaming** (`StreamingManager`), **lossless close-up `THREE.LOD`** (`MeshSimplifier`), auto-instancing with global triangle budgets, Vite plugin + `.blend` HMR, 9 live toggles, performance presets, adaptive DPR, and strict `.dispose()`.
@@ -203,7 +204,7 @@ PlugBlend resolves Blender structs dynamically from each file's embedded `DNA1` 
 ### Partial / Graceful Fallback
 - **Compression:** Uncompressed (`BLENDER`), Gzip (`DecompressionStream` / `fflate`), and Zstandard / Seekable Zstandard (`fzstd` or pluggable `decompressZstd` hook). Invalid/unsupported files throw typed `PlugBlendError` subclasses with hints instead of corrupting buffers.
 - **External Textures:** Un-packed external file paths log `MISSING_EXTERNAL_TEXTURE` warnings and keep base PBR colors intact.
-- **Modifiers, Physics & Animations:** Evaluates `Mirror`, `Array`, `Solidify`, `Subsurf`, `Displace`, `SimpleDeform`, `Weld`, `WeightedNormal`, `ParticleSystem` surface scattering, live Geometry Nodes Cloth Dynamics + Tearing, and legacy + Blender 4.4–5.3 Slotted Action F-Curves. Unsupported destructive modifiers (e.g. `Bevel`, `Boolean`) or complex procedural Geometry Nodes generators preserve base geometry cleanly and report grouped diagnostics.
+- **Modifiers, Physics & Animations:** Evaluates `Mirror`, `Array`, `Solidify`, `Subsurf`, `Displace`, `SimpleDeform`, `Weld`, `WeightedNormal`, `ParticleSystem` surface scattering, live Geometry Nodes Repeat Zones / Simulation Zones / Cloth Dynamics + Tearing, and legacy + Blender 4.4–5.3 Slotted Action F-Curves. Unsupported destructive modifiers (e.g. `Boolean`, standalone `Bevel`) or unimplemented Geometry Nodes operators preserve base geometry cleanly and report grouped diagnostics.
 
 ### Roadmap (Extension Hooks Ready)
 - Arbitrary Cycles/EEVEE shader node graphs (`MaterialNodeTranslator`)

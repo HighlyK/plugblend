@@ -9,6 +9,16 @@ const repoRoot = path.resolve(__dirname, '../..');
 
 const LOCAL_DEMO_BLENDS = [
   {
+    key: 'flower',
+    file: 'repeat_zone_flower_by_MiRA.blend',
+    label: 'Blooming Rose (Blender 4.0 · GeoNodes Repeat Zone)',
+  },
+  {
+    key: 'pudding',
+    file: 'jiggly_pudding.blend',
+    label: 'Jiggly Pudding (Blender 3.6 · GeoNodes Simulation Zone)',
+  },
+  {
     key: 'cloth',
     file: 'cloth_tear_space_fabric.blend',
     label: 'Space Fabric Cloth Tear (Blender 5.2 · GeoNodes)',

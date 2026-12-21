@@ -18,6 +18,7 @@ import type {
   ParsedArmature,
   ParsedBlendScene,
   ParsedCamera,
+  ParsedGeoNodesProgram,
   ParsedImage,
   ParsedLight,
   ParsedMaterial,
@@ -342,6 +343,8 @@ export async function parseBlendScene(
     const meshesMap = new Map<bigint, BlendMeshData>();
     const objectMeshesMap = new Map<bigint, BlendMeshData>();
     const geoNodesInstances: GeoNodesInstanceBatch[] = [];
+    const geoNodesPrograms: Array<{ objectAddress: bigint; program: ParsedGeoNodesProgram }> = [];
+    const activeSceneTimeline = blendScenes[activeSceneIndex]?.timeline;
     let evaluatedModifierCount = 0;
 
     for (const obj of objectsMap.values()) {
@@ -354,12 +357,25 @@ export async function parseBlendScene(
       let modified = false;
       if (evaluateModifiers && obj.modifiers.length > 0 && obj.type === 'MESH') {
         try {
-          const evalRes = evaluateObjectModifiers(file, obj, raw, objectsMap, warnings, extensions);
+          const evalRes = evaluateObjectModifiers(
+            file,
+            obj,
+            raw,
+            objectsMap,
+            warnings,
+            extensions,
+            materialsMap,
+            rawMeshes,
+            activeSceneTimeline,
+          );
           finalRaw = evalRes.mesh;
           modified = evalRes.modified;
           evaluatedModifierCount += evalRes.evaluatedCount;
           if (evalRes.geoNodesBatches.length > 0) {
             geoNodesInstances.push(...evalRes.geoNodesBatches);
+          }
+          for (const prog of evalRes.geoNodesPrograms) {
+            geoNodesPrograms.push({ objectAddress: obj.address, program: prog });
           }
         } catch (err) {
           warnings.push({
@@ -856,6 +872,17 @@ export async function parseBlendScene(
       };
       walkCols(sc.collections);
 
+      const materialIdByName: Record<string, number> = {};
+      for (const pm of parsedMaterials) {
+        if (pm.name) materialIdByName[pm.name] = pm.id;
+      }
+      const sceneGeoPrograms: ParsedGeoNodesProgram[] = [];
+      for (const entry of geoNodesPrograms) {
+        if (!sceneObjSet.has(entry.objectAddress)) continue;
+        entry.program.materialIdByName = materialIdByName;
+        sceneGeoPrograms.push(entry.program);
+      }
+
       parsedScenes.push({
         id: sIdx,
         name: sc.name,
@@ -873,6 +900,7 @@ export async function parseBlendScene(
         customProperties: sc.customProperties,
         nodes,
         geoNodesBatches: sceneGeoBatches,
+        geoNodesPrograms: sceneGeoPrograms,
         curvePaths: curvePaths
           .filter((cp) => sceneObjSet.has(cp.objectAddress) && cp.pointCount >= 2)
           .map((cp) => ({
@@ -938,6 +966,7 @@ export async function parseBlendScene(
         customProperties: {},
         nodes: [],
         geoNodesBatches: [],
+        geoNodesPrograms: [],
         curvePaths: [],
         pointCaches: [],
         rigidBodies: [],

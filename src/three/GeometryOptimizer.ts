@@ -71,11 +71,16 @@ export class GeometryOptimizer {
       geom.setAttribute('skinWeight', new THREE.BufferAttribute(prim.weights, 4));
     }
 
-    // Bind Blender 5.x custom point attributes (e.g. `Group2`, `rest_position`) and shader attribute bridges
+    // Bind Blender custom point & face-corner attributes (e.g. `Group2`, `height`, `uv_map2`) and shader attribute bridges
     if (prim.customAttributes) {
       for (const [attrName, attrData] of Object.entries(prim.customAttributes)) {
         if (attrData.array && attrData.array.length > 0) {
-          geom.setAttribute(attrName, new THREE.BufferAttribute(attrData.array, attrData.itemSize));
+          const bufAttr = new THREE.BufferAttribute(attrData.array, attrData.itemSize);
+          geom.setAttribute(attrName, bufAttr);
+          const safeName = attrName.replace(/[^a-zA-Z0-9_]/g, '_');
+          if (safeName) {
+            geom.setAttribute(`aBlendAttr_${safeName}`, bufAttr);
+          }
         }
       }
       const vCount = prim.positions.length / 3;

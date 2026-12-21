@@ -409,8 +409,8 @@ body,
 /* Toast */
 #toast {
   position: absolute;
-  bottom: 42px;
-  left: 14px;
+  top: 14px;
+  right: 14px;
   padding: 6px 10px;
   background: var(--surface);
   border: 1px solid var(--border-strong);

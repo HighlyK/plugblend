@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import { AnimationController, type PlayAnimationOptions } from '../controls/AnimationController.js';
 import { ConstraintSolver } from '../controls/ConstraintSolver.js';
+import { GeoNodesController } from '../controls/GeoNodesController.js';
 import { OrbitController } from '../controls/OrbitController.js';
 import { PhysicsController } from '../controls/PhysicsController.js';
 import { ResizeController } from '../controls/ResizeController.js';
@@ -224,6 +225,7 @@ export class PlugBlendScene {
   private builtScene: BuiltBlendScene | null = null;
   private lastLoadedAsset: LoadedBlendAsset | null = null;
   private animationController: AnimationController | null = null;
+  private geoNodesController: GeoNodesController | null = null;
   private constraintSolver: ConstraintSolver | null = null;
   private physicsController: PhysicsController | null = null;
   private scrollSyncController: ScrollSyncController | null = null;
@@ -730,15 +732,35 @@ export class PlugBlendScene {
 
   pauseAnimations(): void {
     this.animationController?.pause();
+    this.geoNodesController?.pause();
   }
 
   resumeAnimations(): void {
     this.animationController?.resume();
+    this.geoNodesController?.play();
     this.requestRender();
   }
 
   seekAnimation(seconds: number): void {
     this.animationController?.seek(seconds);
+    this.geoNodesController?.seek(seconds);
+    this.requestRender();
+  }
+
+  getGeoNodesController(): GeoNodesController | null {
+    return this.geoNodesController;
+  }
+
+  /** Applies an interactive impulse to live Simulation Zone controllers (e.g. Jiggly Pudding `Empty`). */
+  impulseSimulation(strength = 3.2): boolean {
+    const ok = this.geoNodesController?.impulseSimulation(strength) ?? false;
+    if (ok) this.requestRender();
+    return ok;
+  }
+
+  /** Resets any active Geometry Nodes Simulation Zones back to frame 0. */
+  resetSimulation(): void {
+    this.geoNodesController?.resetSimulation();
     this.requestRender();
   }
 
@@ -998,6 +1020,35 @@ export class PlugBlendScene {
     );
     this.physicsController.enabled = this.features.isEnabled('physics');
 
+    // Hydrate live Geometry Nodes VM runtime controller (Repeat Zones, Simulation Zones, SceneTime!)
+    const gnPrograms = built.sceneDescriptor.geoNodesPrograms ?? [];
+    if (gnPrograms.length > 0) {
+      const materialsById = new Map(parsed.materials.map((m) => [m.id, m]));
+      const imagesById = new Map(parsed.images.map((i) => [i.id, i]));
+      this.geoNodesController = await GeoNodesController.create({
+        root: built.root,
+        objectsByName: built.objectsByName,
+        programs: gnPrograms,
+        timeline: built.sceneDescriptor.timeline,
+        materialBuilder: built.materialBuilder,
+        materialsById,
+        imagesById,
+        castShadows: shadowsActive,
+        onMeshesUpdated: (meshes) => {
+          for (const m of meshes) {
+            this.originalMaterials.set(m, m.material);
+            if (this.shadingMode !== 'pbr') {
+              if (this.shadingMode === 'clay') m.material = this.clayMaterial;
+              else if (this.shadingMode === 'normals') m.material = this.normalMaterial;
+              else if (this.shadingMode === 'wireframe') this.setWireframeFlag(m.material, true);
+            }
+          }
+        },
+      });
+      this.geoNodesController.animationsEnabled = this.features.isEnabled('animations');
+      this.geoNodesController.physicsEnabled = this.features.isEnabled('physics');
+    }
+
     // Attach any registered AnimationRigAdapter extension runtimes
     for (const adapter of this.extensions.getAnimationRigAdapters()) {
       const ctx = {
@@ -1041,6 +1092,7 @@ export class PlugBlendScene {
       if (built.activeBlendCamera) {
         this.orbitController.alignToCamera(built.activeBlendCamera, fullBounds);
       } else {
+        this.geoNodesController?.expandFramingBounds(fullBounds);
         this.orbitController.frameObject(built.root, fullBounds);
       }
     }
@@ -1088,6 +1140,8 @@ export class PlugBlendScene {
     this.rigRuntimes = [];
     this.animationController?.dispose();
     this.animationController = null;
+    this.geoNodesController?.dispose();
+    this.geoNodesController = null;
     this.constraintSolver = null;
     this.physicsController = null;
     this.postProcessing?.dispose();
@@ -1109,6 +1163,7 @@ export class PlugBlendScene {
 
     this.features.onFeature('shadows', (enabled) => {
       this.performance.setShadowsFeatureEnabled(enabled);
+      this.geoNodesController?.setShadowsEnabled(enabled);
       this.modelRoot.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.castShadow = enabled;
@@ -1126,6 +1181,9 @@ export class PlugBlendScene {
     this.features.onFeature('animations', (enabled) => {
       if (this.animationController) {
         this.animationController.enabled = enabled;
+      }
+      if (this.geoNodesController) {
+        this.geoNodesController.animationsEnabled = enabled;
       }
     });
 
@@ -1146,6 +1204,9 @@ export class PlugBlendScene {
     this.features.onFeature('physics', (enabled) => {
       if (this.physicsController) {
         this.physicsController.enabled = enabled;
+      }
+      if (this.geoNodesController) {
+        this.geoNodesController.physicsEnabled = enabled;
       }
     });
 
@@ -1275,6 +1336,10 @@ export class PlugBlendScene {
     if (this.features.isEnabled('physics') && this.physicsController) {
       const animTime = this.animationController?.currentTime;
       this.physicsController.update(delta, animTime);
+    }
+
+    if (this.geoNodesController) {
+      this.geoNodesController.update(delta);
     }
 
     if (this.rigRuntimes.length > 0 && this.features.isEnabled('animations')) {

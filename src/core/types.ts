@@ -194,10 +194,14 @@ export interface RawMeshData {
   shapeKeys: BlendShapeKeyInfo[];
   materialSlots: (bigint | null)[];
   keyAddress: bigint;
-  /** Optional named point-domain float attributes (e.g. `Group2`, `stress`, `tear_weight`). */
+  /** Optional named point-domain float attributes (e.g. `Group2`, `height`, `stress`, `tear_weight`). */
   pointFloatAttrs?: Record<string, Float32Array>;
   /** Optional named point-domain vec3 attributes (e.g. `rest_position`). */
   pointVec3Attrs?: Record<string, Float32Array>;
+  /** Optional named face-corner (loop) domain float attributes. */
+  loopFloatAttrs?: Record<string, Float32Array>;
+  /** Optional named face-corner (loop) domain vec3 attributes (e.g. `uv_map`, `uv_map2`). */
+  loopVec3Attrs?: Record<string, Float32Array>;
   /** Optional named edge-domain boolean tear mask / edge list for cloth tearing. */
   edgeVerts?: Int32Array | null;
   tearEdgeMask?: Uint8Array | null;
@@ -932,6 +936,135 @@ export interface ParsedGeoNodesBatch {
   matricesYUp: Float32Array;
 }
 
+export type GNSocketType =
+  | 'float'
+  | 'int'
+  | 'bool'
+  | 'vector'
+  | 'rgba'
+  | 'string'
+  | 'geometry'
+  | 'object'
+  | 'collection'
+  | 'material'
+  | 'rotation'
+  | 'unknown';
+
+export interface GNSocketIR {
+  name: string;
+  identifier: string;
+  type: GNSocketType;
+  defaultValue: number | boolean | number[] | string | null;
+  objectName?: string | null;
+  collectionName?: string | null;
+  materialName?: string | null;
+}
+
+export interface GNZoneItemIR {
+  name: string;
+  socketType: number;
+  attributeDomain?: number;
+  identifier: number;
+}
+
+export interface GNNodeStorageIR {
+  mapRange?: {
+    dataType: number;
+    interpolation: number;
+    clamp: boolean;
+  };
+  switchInputType?: number;
+  fillType?: number;
+  transformSpace?: number;
+  mode?: number;
+  attributeDomain?: number;
+  attributeDataType?: number;
+  sampleClamp?: boolean;
+  floatCurvePoints?: Array<[number, number]>;
+  noiseDimensions?: number;
+  repeatOutputNodeId?: number;
+  repeatItems?: GNZoneItemIR[];
+  simOutputNodeId?: number;
+  simItems?: GNZoneItemIR[];
+  colorRamp?: {
+    interpolation: number;
+    stops: ColorRampStop[];
+  };
+  mixDataType?: number;
+  mixBlendType?: number;
+  mixClampResult?: boolean;
+  subdivUvSmooth?: number;
+}
+
+export interface GNNodeIR {
+  id: string;
+  identifier: number;
+  idname: string;
+  name: string;
+  muted: boolean;
+  custom1: number;
+  custom2: number;
+  groupTreeId?: string | null;
+  objectName?: string | null;
+  collectionName?: string | null;
+  storage?: GNNodeStorageIR;
+  inputs: GNSocketIR[];
+  outputs: GNSocketIR[];
+}
+
+export interface GNLinkIR {
+  fromNode: string;
+  fromSocket: string;
+  toNode: string;
+  toSocket: string;
+  multiInputSortId?: number;
+}
+
+export interface GNTreeIR {
+  id: string;
+  name: string;
+  nodes: GNNodeIR[];
+  links: GNLinkIR[];
+}
+
+export interface GNBaseMeshSnapshot {
+  name: string;
+  positionsBlender: Float32Array;
+  loopVerts: Int32Array;
+  polyLoopStarts: Int32Array;
+  polyLoopCounts: Int32Array;
+  polyMatIndex: Int16Array;
+  polySmooth: Uint8Array;
+  loopUVsBlender: Float32Array | null;
+  materialNames: (string | null)[];
+}
+
+export interface GNObjectRefSnapshot {
+  name: string;
+  matrixWorldBlender: number[];
+  mesh?: GNBaseMeshSnapshot | null;
+}
+
+export interface ParsedGeoNodesProgram {
+  objectName: string;
+  modifierName: string;
+  nodeGroupName: string;
+  rootTreeId: string;
+  trees: Record<string, GNTreeIR>;
+  modifierInputs: Record<string, number | boolean | number[] | string | null>;
+  outputAttributeMap: Record<string, string>;
+  hasSceneTime: boolean;
+  hasSimulationZone: boolean;
+  hasRepeatZone: boolean;
+  referencedObjectNames: string[];
+  referencedObjects: Record<string, GNObjectRefSnapshot>;
+  objectMatrixBlender: number[];
+  baseMesh: GNBaseMeshSnapshot;
+  materialIdByName: Record<string, number>;
+  /** Optional post-Geometry-Nodes bevel parameters (from trailing `BevelModifierData`). */
+  postBevel?: { width: number; segments: number } | null;
+}
+
 export interface ParsedCurvePath {
   name: string;
   objectName: string;
@@ -989,6 +1122,8 @@ export interface ParsedSceneDescriptor {
   customProperties: BlendCustomProperties;
   nodes: ParsedSceneNode[];
   geoNodesBatches: ParsedGeoNodesBatch[];
+  /** Live executable Geometry Nodes programs (Repeat Zones, Simulation Zones, SceneTime animations). */
+  geoNodesPrograms: ParsedGeoNodesProgram[];
   curvePaths: ParsedCurvePath[];
   pointCaches: ParsedPointCache[];
   rigidBodies: SerializedRigidBody[];

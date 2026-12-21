@@ -30,6 +30,7 @@ export {
 // 2. Engine-Agnostic Core Parser, Web Worker & AST Types
 export {
   BlendWorkerParser,
+  buildMeshFromRaw,
   collectTransferables,
   decodeTiffRgba,
   decompressBlend,
@@ -39,6 +40,7 @@ export {
   detachCompact,
   EventEmitter,
   FlatBlendByteSource,
+  GeoNodesVM,
   parseBlend,
   parseBlendFile,
   parseBlendHeader,
@@ -51,6 +53,9 @@ export {
   type DecompressOptions,
   type DecompressResult,
   type EventHandler,
+  type ExternalObjectTransform,
+  type GeoNodesEvalPart,
+  type GeoNodesVMEvalOutput,
   type ZstdSeekFrame,
 } from './core/index.js';
 export type * from './core/types.js';
@@ -106,12 +111,15 @@ export {
   AnimationController,
   ConstraintSolver,
   findObjectByBlendName,
+  GeoNodesController,
   OrbitController,
   PhysicsController,
   ResizeController,
   samplePolyline,
   ScrollSyncController,
+  yUpMatrixToBlender,
   type CameraKeyframe,
+  type GeoNodesControllerOptions,
   type PlayAnimationOptions,
   type ResizeControllerOptions,
   type ScrollSyncOptions,

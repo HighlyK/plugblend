@@ -268,6 +268,12 @@ export async function buildThreeSceneFromParsed(
   }
   for (const rb of sceneDesc.rigidBodies) excludedNames.add(rb.objectName);
   for (const pc of sceneDesc.pointCaches) excludedNames.add(pc.objectName);
+  const geoNodesDynamicNames = new Set<string>();
+  for (const prog of sceneDesc.geoNodesPrograms ?? []) {
+    geoNodesDynamicNames.add(prog.objectName);
+    excludedNames.add(prog.objectName);
+    for (const refName of prog.referencedObjectNames) excludedNames.add(refName);
+  }
   const geoNodesPlaceholderNodeIds = new Set<number>();
   for (const node of sceneDesc.nodes) {
     if (excludedNames.has(node.name)) excludedNodeIds.add(node.id);
@@ -341,8 +347,10 @@ export async function buildThreeSceneFromParsed(
       }
 
       const isSkinned = Boolean(node.skin && meshData.hasSkinning);
+      const isGeoNodesDynamic = geoNodesDynamicNames.has(node.name);
       const isAnimatedOrCloth =
         excludedNodeIds.has(node.id) ||
+        isGeoNodesDynamic ||
         meshData.shapeKeyNames.length > 0 ||
         node.modifiers.some((m) => m.name.toLowerCase().includes('cloth'));
 
@@ -361,7 +369,7 @@ export async function buildThreeSceneFromParsed(
         const builtPrims = geomOpt.getOrBuildMesh(meshData);
         const allowLod = !isSkinned && !isAnimatedOrCloth && (lodBias < 0.96 || sceneTriScale < 0.96);
 
-        if (builtPrims.length === 1) {
+        if (builtPrims.length === 1 && !isGeoNodesDynamic) {
           const bp = builtPrims[0];
           const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
           const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);

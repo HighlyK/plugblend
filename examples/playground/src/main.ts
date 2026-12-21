@@ -60,6 +60,8 @@ const dropOverlay = document.getElementById('drop-overlay') as HTMLDivElement;
 
 const animBar = document.getElementById('anim-bar') as HTMLDivElement;
 const btnAnimPlay = document.getElementById('btn-anim-play') as HTMLButtonElement;
+const btnSimImpulse = document.getElementById('btn-sim-impulse') as HTMLButtonElement;
+const btnSimReset = document.getElementById('btn-sim-reset') as HTMLButtonElement;
 const animSelect = document.getElementById('anim-select') as HTMLSelectElement;
 const animScrub = document.getElementById('anim-scrub') as HTMLInputElement;
 const animTime = document.getElementById('anim-time') as HTMLSpanElement;
@@ -301,9 +303,13 @@ pbScene.onFrame(({ metrics }) => {
   if (selectionBoxHelper) selectionBoxHelper.update();
 
   const anim = pbScene.getAnimationController();
+  const gn = pbScene.getGeoNodesController();
   if (anim && anim.playing && anim.duration > 0) {
     animScrub.value = String(anim.currentTime / anim.duration);
     animTime.textContent = `${anim.currentTime.toFixed(2)}s / ${anim.duration.toFixed(2)}s`;
+  } else if (gn && gn.hasSceneTimeAnimation && gn.duration > 0) {
+    animScrub.value = String(gn.currentTime / gn.duration);
+    animTime.textContent = `F${Math.round(gn.currentFrame)} · ${gn.currentTime.toFixed(2)}s`;
   }
 
   const now = performance.now();
@@ -340,10 +346,15 @@ function refreshStatusStrip(fps?: number, paused?: boolean): void {
 function onAssetLoaded(asset: LoadedBlendAsset): void {
   const { parsed, sceneIndex, root, cameras, animations } = asset;
 
-  // Align subtle studio grid below loaded scene bounding box
+  // Align subtle studio grid cleanly underneath & centered on the loaded scene bounding box
   root.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(root);
-  if (!box.isEmpty()) gridHelper.position.y = box.min.y - 0.01;
+  if (!box.isEmpty()) {
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const clearance = Math.max(0.08, size.length() * 0.015);
+    gridHelper.position.set(Math.round(center.x), box.min.y - clearance, Math.round(center.z));
+  }
 
   // Scene selector (only shown when .blend contains multiple Blender Scenes)
   sceneSelect.innerHTML = '';
@@ -366,9 +377,19 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
   });
   cameraSelect.value = 'orbit';
 
-  // Animation dock
+  // Animation & GeoNodes Simulation transport dock
   const animCtrl = pbScene.getAnimationController();
+  const gnCtrl = pbScene.getGeoNodesController();
+  const hasSim = Boolean(gnCtrl?.hasSimulationZone);
+  const hasGnTime = Boolean(gnCtrl?.hasSceneTimeAnimation && (gnCtrl?.duration ?? 0) > 0);
+
+  btnSimImpulse.classList.toggle('hidden', !hasSim);
+  btnSimReset.classList.toggle('hidden', !hasSim);
+
   if (animCtrl && animations.length > 0) {
+    animSelect.classList.remove('hidden');
+    animScrub.classList.remove('hidden');
+    btnAnimPlay.classList.remove('hidden');
     animSelect.innerHTML = '';
     animations.forEach((clip, idx) => {
       const opt = document.createElement('option');
@@ -379,6 +400,21 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
     btnAnimPlay.textContent = animCtrl.playing ? 'Pause' : 'Play';
     animScrub.value = '0';
     animTime.textContent = `0.00s / ${animations[0].duration.toFixed(2)}s`;
+    animBar.classList.remove('hidden');
+  } else if (hasGnTime && gnCtrl) {
+    animSelect.classList.remove('hidden');
+    animScrub.classList.remove('hidden');
+    btnAnimPlay.classList.remove('hidden');
+    animSelect.innerHTML = `<option value="0">GeoNodes SceneTime (${gnCtrl.duration.toFixed(2)}s)</option>`;
+    btnAnimPlay.textContent = gnCtrl.playing ? 'Pause' : 'Play';
+    animScrub.value = String(gnCtrl.currentTime / Math.max(0.001, gnCtrl.duration));
+    animTime.textContent = `F${Math.round(gnCtrl.currentFrame)} · ${gnCtrl.currentTime.toFixed(2)}s`;
+    animBar.classList.remove('hidden');
+  } else if (hasSim) {
+    animSelect.classList.add('hidden');
+    animScrub.classList.add('hidden');
+    btnAnimPlay.classList.add('hidden');
+    animTime.textContent = 'Live GeoNodes Physics';
     animBar.classList.remove('hidden');
   } else {
     animBar.classList.add('hidden');
@@ -695,6 +731,7 @@ function renderAuditTab(asset: LoadedBlendAsset): void {
 
 function updateDebugHandle(): void {
   const asset = pbScene.getAsset();
+  const gn = pbScene.getGeoNodesController();
   (window as unknown as Record<string, unknown>).__PLUGBLEND_PLAYGROUND__ = {
     loaded: Boolean(asset),
     fileName: activeFileName,
@@ -704,8 +741,17 @@ function updateDebugHandle(): void {
     performance: pbScene.getPerformance(),
     metrics: pbScene.getMetrics(),
     stats: asset?.parsed.stats ?? null,
+    warnings: asset?.parsed.warnings ?? [],
     instancedBatches: asset?.instancedBatches ?? 0,
     activeScene: asset?.parsed.scenes[asset.sceneIndex]?.name ?? null,
+    geoNodesPrograms: asset?.parsed.scenes[asset.sceneIndex]?.geoNodesPrograms?.length ?? 0,
+    setFrame: (f: number) => {
+      gn?.pause();
+      gn?.setFrame(f);
+      pbScene.requestRender();
+    },
+    impulseSimulation: (s = 3.2) => pbScene.impulseSimulation(s),
+    resetSimulation: () => pbScene.resetSimulation(),
   };
 }
 
@@ -893,27 +939,51 @@ btnExportReport.addEventListener('click', () => {
 
 btnAnimPlay.addEventListener('click', () => {
   const anim = pbScene.getAnimationController();
-  if (!anim) return;
-  if (anim.playing) {
+  const gn = pbScene.getGeoNodesController();
+  const hasAnim = Boolean(anim && anim.clipCount > 0);
+  const isPlaying = hasAnim ? Boolean(anim?.playing) : Boolean(gn?.playing);
+  if (isPlaying) {
     pbScene.pauseAnimations();
     btnAnimPlay.textContent = 'Play';
   } else {
-    pbScene.playAnimation(Number.parseInt(animSelect.value, 10) || 0);
+    if (hasAnim) pbScene.playAnimation(Number.parseInt(animSelect.value, 10) || 0);
+    else pbScene.resumeAnimations();
     btnAnimPlay.textContent = 'Pause';
   }
 });
 
+btnSimImpulse.addEventListener('click', () => {
+  pbScene.impulseSimulation(2.4);
+  showToast('Applied impulse to Simulation Zone controller');
+});
+
+btnSimReset.addEventListener('click', () => {
+  pbScene.resetSimulation();
+  showToast('Simulation Zone reset');
+});
+
 animSelect.addEventListener('change', () => {
-  pbScene.playAnimation(Number.parseInt(animSelect.value, 10) || 0);
+  const anim = pbScene.getAnimationController();
+  if (anim && anim.clipCount > 0) {
+    pbScene.playAnimation(Number.parseInt(animSelect.value, 10) || 0);
+  } else {
+    pbScene.resumeAnimations();
+  }
   btnAnimPlay.textContent = 'Pause';
 });
 
 animScrub.addEventListener('input', () => {
   const anim = pbScene.getAnimationController();
-  if (!anim || anim.duration <= 0) return;
-  const t = Number.parseFloat(animScrub.value) * anim.duration;
-  pbScene.seekAnimation(t);
-  animTime.textContent = `${t.toFixed(2)}s / ${anim.duration.toFixed(2)}s`;
+  const gn = pbScene.getGeoNodesController();
+  if (anim && anim.duration > 0) {
+    const t = Number.parseFloat(animScrub.value) * anim.duration;
+    pbScene.seekAnimation(t);
+    animTime.textContent = `${t.toFixed(2)}s / ${anim.duration.toFixed(2)}s`;
+  } else if (gn && gn.duration > 0) {
+    const t = Number.parseFloat(animScrub.value) * gn.duration;
+    pbScene.seekAnimation(t);
+    animTime.textContent = `F${Math.round(gn.currentFrame)} · ${t.toFixed(2)}s`;
+  }
 });
 
 document.querySelectorAll('.tab').forEach((tabBtn) => {
