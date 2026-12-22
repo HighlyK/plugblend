@@ -274,6 +274,15 @@ export async function buildThreeSceneFromParsed(
     excludedNames.add(prog.objectName);
     for (const refName of prog.referencedObjectNames) excludedNames.add(refName);
   }
+  const fluidDomainNames = new Set<string>();
+  for (const sim of sceneDesc.fluidSimulations ?? []) {
+    if (sim.domainType === 'LIQUID') {
+      fluidDomainNames.add(sim.domainObjectName);
+      excludedNames.add(sim.domainObjectName);
+      for (const fl of sim.flows) excludedNames.add(fl.objectName);
+      for (const ef of sim.effectors) excludedNames.add(ef.objectName);
+    }
+  }
   const geoNodesPlaceholderNodeIds = new Set<number>();
   for (const node of sceneDesc.nodes) {
     if (excludedNames.has(node.name)) excludedNodeIds.add(node.id);
@@ -332,7 +341,15 @@ export async function buildThreeSceneFromParsed(
       obj = light;
     } else if (node.meshId !== null && meshesById.has(node.meshId)) {
       const meshData = meshesById.get(node.meshId)!;
-      if (geoNodesPlaceholderNodeIds.has(node.id)) {
+      if (fluidDomainNames.has(node.name)) {
+        // Liquid Domain: mount clean Group carrying Blender material slot ID (FluidController injects live liquid mesh!)
+        const domGroup = new THREE.Group();
+        domGroup.name = node.name;
+        const primaryMatId = node.materialIds[0] ?? meshData.materialIds[0] ?? null;
+        domGroup.userData.fluidMaterialId = primaryMatId;
+        domGroup.userData.fluidDomain = true;
+        obj = domGroup;
+      } else if (geoNodesPlaceholderNodeIds.has(node.id)) {
         const placeholder = new THREE.Group();
         placeholder.name = node.name;
         applyLocalMatrix(placeholder, node.localMatrixYUp);
@@ -344,99 +361,99 @@ export async function buildThreeSceneFromParsed(
         objectsByNodeId.set(node.id, placeholder);
         objectsByName.set(node.name, placeholder);
         continue;
-      }
-
-      const isSkinned = Boolean(node.skin && meshData.hasSkinning);
-      const isGeoNodesDynamic = geoNodesDynamicNames.has(node.name);
-      const isAnimatedOrCloth =
-        excludedNodeIds.has(node.id) ||
-        isGeoNodesDynamic ||
-        meshData.shapeKeyNames.length > 0 ||
-        node.modifiers.some((m) => m.name.toLowerCase().includes('cloth'));
-
-      if (streamingManager && !isSkinned && !isAnimatedOrCloth) {
-        // Lightweight AABB proxy anchor — geometry & textures stream on demand when in camera frustum!
-        const anchor = new THREE.Group();
-        anchor.name = node.name;
-        const localBox = new THREE.Box3();
-        if (meshData.bboxMin && meshData.bboxMax) {
-          localBox.min.set(meshData.bboxMin[0], meshData.bboxMin[1], meshData.bboxMin[2]);
-          localBox.max.set(meshData.bboxMax[0], meshData.bboxMax[1], meshData.bboxMax[2]);
-        }
-        streamingManager.register({ node, anchor, meshData, localBox });
-        obj = anchor;
       } else {
-        const builtPrims = geomOpt.getOrBuildMesh(meshData);
-        const allowLod = !isSkinned && !isAnimatedOrCloth && (lodBias < 0.96 || sceneTriScale < 0.96);
+        const isSkinned = Boolean(node.skin && meshData.hasSkinning);
+        const isGeoNodesDynamic = geoNodesDynamicNames.has(node.name);
+        const isAnimatedOrCloth =
+          excludedNodeIds.has(node.id) ||
+          isGeoNodesDynamic ||
+          meshData.shapeKeyNames.length > 0 ||
+          node.modifiers.some((m) => m.name.toLowerCase().includes('cloth'));
 
-        if (builtPrims.length === 1 && !isGeoNodesDynamic) {
-          const bp = builtPrims[0];
-          const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
-          const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
-          if (allowLod && bp.morphTargetNames.length === 0) {
-            obj = buildAdaptiveMeshOrLod(bp.geometry, mat, {
-              lodBias,
-              sceneTriangleScale: sceneTriScale,
-              enableMultiLevelLod: true,
-              castShadow: castShadows,
-              receiveShadow: castShadows,
-              name: node.name,
-              tracker,
-            });
-          } else {
-            const meshObj = isSkinned
-              ? new THREE.SkinnedMesh(bp.geometry, mat)
-              : new THREE.Mesh(bp.geometry, mat);
-            meshObj.name = node.name;
-            meshObj.castShadow = castShadows;
-            meshObj.receiveShadow = castShadows;
-            meshObj.frustumCulled = !isSkinned;
-            if (bp.morphTargetNames.length > 0) {
-              meshObj.updateMorphTargets();
-              meshObj.morphTargetInfluences = [...bp.morphTargetDefaults];
-              meshObj.morphTargetDictionary = Object.fromEntries(
-                bp.morphTargetNames.map((n, i) => [n, i]),
-              );
-            }
-            obj = meshObj;
+        if (streamingManager && !isSkinned && !isAnimatedOrCloth) {
+          // Lightweight AABB proxy anchor — geometry & textures stream on demand when in camera frustum!
+          const anchor = new THREE.Group();
+          anchor.name = node.name;
+          const localBox = new THREE.Box3();
+          if (meshData.bboxMin && meshData.bboxMax) {
+            localBox.min.set(meshData.bboxMin[0], meshData.bboxMin[1], meshData.bboxMin[2]);
+            localBox.max.set(meshData.bboxMax[0], meshData.bboxMax[1], meshData.bboxMax[2]);
           }
+          streamingManager.register({ node, anchor, meshData, localBox });
+          obj = anchor;
         } else {
-          const group = new THREE.Group();
-          group.name = node.name;
-          for (let pi = 0; pi < builtPrims.length; pi++) {
-            const bp = builtPrims[pi];
+          const builtPrims = geomOpt.getOrBuildMesh(meshData);
+          const allowLod = !isSkinned && !isAnimatedOrCloth && (lodBias < 0.96 || sceneTriScale < 0.96);
+
+          if (builtPrims.length === 1 && !isGeoNodesDynamic) {
+            const bp = builtPrims[0];
             const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
             const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
             if (allowLod && bp.morphTargetNames.length === 0) {
-              const lodOrMesh = buildAdaptiveMeshOrLod(bp.geometry, mat, {
+              obj = buildAdaptiveMeshOrLod(bp.geometry, mat, {
                 lodBias,
                 sceneTriangleScale: sceneTriScale,
                 enableMultiLevelLod: true,
                 castShadow: castShadows,
                 receiveShadow: castShadows,
-                name: `${node.name}_prim${pi}`,
+                name: node.name,
                 tracker,
               });
-              group.add(lodOrMesh);
             } else {
-              const primMesh = isSkinned
+              const meshObj = isSkinned
                 ? new THREE.SkinnedMesh(bp.geometry, mat)
                 : new THREE.Mesh(bp.geometry, mat);
-              primMesh.name = `${node.name}_prim${pi}`;
-              primMesh.castShadow = castShadows;
-              primMesh.receiveShadow = castShadows;
-              primMesh.frustumCulled = !isSkinned;
+              meshObj.name = node.name;
+              meshObj.castShadow = castShadows;
+              meshObj.receiveShadow = castShadows;
+              meshObj.frustumCulled = !isSkinned;
               if (bp.morphTargetNames.length > 0) {
-                primMesh.updateMorphTargets();
-                primMesh.morphTargetInfluences = [...bp.morphTargetDefaults];
-                primMesh.morphTargetDictionary = Object.fromEntries(
+                meshObj.updateMorphTargets();
+                meshObj.morphTargetInfluences = [...bp.morphTargetDefaults];
+                meshObj.morphTargetDictionary = Object.fromEntries(
                   bp.morphTargetNames.map((n, i) => [n, i]),
                 );
               }
-              group.add(primMesh);
+              obj = meshObj;
             }
+          } else {
+            const group = new THREE.Group();
+            group.name = node.name;
+            for (let pi = 0; pi < builtPrims.length; pi++) {
+              const bp = builtPrims[pi];
+              const matId = node.materialIds[bp.materialSlot] ?? meshData.materialIds[bp.materialSlot] ?? null;
+              const mat = await matBuilder.getOrBuildMaterial(matId, materialsById, imagesById);
+              if (allowLod && bp.morphTargetNames.length === 0) {
+                const lodOrMesh = buildAdaptiveMeshOrLod(bp.geometry, mat, {
+                  lodBias,
+                  sceneTriangleScale: sceneTriScale,
+                  enableMultiLevelLod: true,
+                  castShadow: castShadows,
+                  receiveShadow: castShadows,
+                  name: `${node.name}_prim${pi}`,
+                  tracker,
+                });
+                group.add(lodOrMesh);
+              } else {
+                const primMesh = isSkinned
+                  ? new THREE.SkinnedMesh(bp.geometry, mat)
+                  : new THREE.Mesh(bp.geometry, mat);
+                primMesh.name = `${node.name}_prim${pi}`;
+                primMesh.castShadow = castShadows;
+                primMesh.receiveShadow = castShadows;
+                primMesh.frustumCulled = !isSkinned;
+                if (bp.morphTargetNames.length > 0) {
+                  primMesh.updateMorphTargets();
+                  primMesh.morphTargetInfluences = [...bp.morphTargetDefaults];
+                  primMesh.morphTargetDictionary = Object.fromEntries(
+                    bp.morphTargetNames.map((n, i) => [n, i]),
+                  );
+                }
+                group.add(primMesh);
+              }
+            }
+            obj = group;
           }
-          obj = group;
         }
       }
     } else {

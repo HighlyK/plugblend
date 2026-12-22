@@ -60,6 +60,7 @@ const dropOverlay = document.getElementById('drop-overlay') as HTMLDivElement;
 
 const animBar = document.getElementById('anim-bar') as HTMLDivElement;
 const btnAnimPlay = document.getElementById('btn-anim-play') as HTMLButtonElement;
+const btnFluidSolver = document.getElementById('btn-fluid-solver') as HTMLButtonElement;
 const btnSimImpulse = document.getElementById('btn-sim-impulse') as HTMLButtonElement;
 const btnSimReset = document.getElementById('btn-sim-reset') as HTMLButtonElement;
 const animSelect = document.getElementById('anim-select') as HTMLSelectElement;
@@ -304,12 +305,15 @@ pbScene.onFrame(({ metrics }) => {
 
   const anim = pbScene.getAnimationController();
   const gn = pbScene.getGeoNodesController();
+  const fl = pbScene.getFluidController();
   if (anim && anim.playing && anim.duration > 0) {
     animScrub.value = String(anim.currentTime / anim.duration);
     animTime.textContent = `${anim.currentTime.toFixed(2)}s / ${anim.duration.toFixed(2)}s`;
   } else if (gn && gn.hasSceneTimeAnimation && gn.duration > 0) {
     animScrub.value = String(gn.currentTime / gn.duration);
     animTime.textContent = `F${Math.round(gn.currentFrame)} · ${gn.currentTime.toFixed(2)}s`;
+  } else if (fl && fl.domainCount > 0) {
+    animTime.textContent = `F${fl.currentFrame} / ${fl.endFrame} · ${formatCompact(fl.particleCount)} pts · ${formatCompact(fl.triangleCount)} tris`;
   }
 
   const now = performance.now();
@@ -347,14 +351,21 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
   const { parsed, sceneIndex, root, cameras, animations } = asset;
 
   // Align subtle studio grid cleanly underneath & centered on the loaded scene bounding box
+  // (Hide studio grid on scenes with giant native floors / liquid basins to avoid visual clutter)
   root.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(root);
+  const flCtrlInit = pbScene.getFluidController();
   if (!box.isEmpty()) {
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
+    const hasHugeFloor = Math.max(size.x, size.z) > 80;
+    gridHelper.visible = !hasHugeFloor;
     const clearance = Math.max(0.08, size.length() * 0.015);
     gridHelper.position.set(Math.round(center.x), box.min.y - clearance, Math.round(center.z));
+  } else {
+    gridHelper.visible = true;
   }
+  void flCtrlInit;
 
   // Scene selector (only shown when .blend contains multiple Blender Scenes)
   sceneSelect.innerHTML = '';
@@ -377,14 +388,20 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
   });
   cameraSelect.value = 'orbit';
 
-  // Animation & GeoNodes Simulation transport dock
+  // Animation, GeoNodes & Liquid Simulation transport dock
   const animCtrl = pbScene.getAnimationController();
   const gnCtrl = pbScene.getGeoNodesController();
+  const flCtrl = pbScene.getFluidController();
   const hasSim = Boolean(gnCtrl?.hasSimulationZone);
+  const hasFluid = Boolean(flCtrl && flCtrl.domainCount > 0);
   const hasGnTime = Boolean(gnCtrl?.hasSceneTimeAnimation && (gnCtrl?.duration ?? 0) > 0);
 
   btnSimImpulse.classList.toggle('hidden', !hasSim);
-  btnSimReset.classList.toggle('hidden', !hasSim);
+  btnFluidSolver.classList.toggle('hidden', !hasFluid);
+  btnSimReset.classList.toggle('hidden', !hasSim && !hasFluid);
+  if (hasFluid && flCtrl) {
+    btnFluidSolver.textContent = `Solver: ${flCtrl.solverMethod}`;
+  }
 
   if (animCtrl && animations.length > 0) {
     animSelect.classList.remove('hidden');
@@ -409,6 +426,13 @@ function onAssetLoaded(asset: LoadedBlendAsset): void {
     btnAnimPlay.textContent = gnCtrl.playing ? 'Pause' : 'Play';
     animScrub.value = String(gnCtrl.currentTime / Math.max(0.001, gnCtrl.duration));
     animTime.textContent = `F${Math.round(gnCtrl.currentFrame)} · ${gnCtrl.currentTime.toFixed(2)}s`;
+    animBar.classList.remove('hidden');
+  } else if (hasFluid && flCtrl) {
+    animSelect.classList.add('hidden');
+    animScrub.classList.add('hidden');
+    btnAnimPlay.classList.remove('hidden');
+    btnAnimPlay.textContent = flCtrl.playing ? 'Pause' : 'Play';
+    animTime.textContent = `F${flCtrl.currentFrame} / ${flCtrl.endFrame} · ${formatCompact(flCtrl.particleCount)} pts · ${formatCompact(flCtrl.triangleCount)} tris`;
     animBar.classList.remove('hidden');
   } else if (hasSim) {
     animSelect.classList.add('hidden');
@@ -732,6 +756,7 @@ function renderAuditTab(asset: LoadedBlendAsset): void {
 function updateDebugHandle(): void {
   const asset = pbScene.getAsset();
   const gn = pbScene.getGeoNodesController();
+  const fl = pbScene.getFluidController();
   (window as unknown as Record<string, unknown>).__PLUGBLEND_PLAYGROUND__ = {
     loaded: Boolean(asset),
     fileName: activeFileName,
@@ -745,13 +770,22 @@ function updateDebugHandle(): void {
     instancedBatches: asset?.instancedBatches ?? 0,
     activeScene: asset?.parsed.scenes[asset.sceneIndex]?.name ?? null,
     geoNodesPrograms: asset?.parsed.scenes[asset.sceneIndex]?.geoNodesPrograms?.length ?? 0,
+    fluidDomains: asset?.parsed.scenes[asset.sceneIndex]?.fluidSimulations?.length ?? 0,
     setFrame: (f: number) => {
       gn?.pause();
       gn?.setFrame(f);
+      if (fl && fl.domainCount > 0) {
+        fl.pause();
+        fl.stepToFrame(f);
+      }
       pbScene.requestRender();
     },
+    setFluidSolver: (method: 'APIC' | 'FLIP', reset = false) => pbScene.setFluidSolver(method, reset),
     impulseSimulation: (s = 3.2) => pbScene.impulseSimulation(s),
-    resetSimulation: () => pbScene.resetSimulation(),
+    resetSimulation: () => {
+      pbScene.resetSimulation();
+      pbScene.resetFluidSimulation();
+    },
   };
 }
 
@@ -940,8 +974,10 @@ btnExportReport.addEventListener('click', () => {
 btnAnimPlay.addEventListener('click', () => {
   const anim = pbScene.getAnimationController();
   const gn = pbScene.getGeoNodesController();
+  const fl = pbScene.getFluidController();
   const hasAnim = Boolean(anim && anim.clipCount > 0);
-  const isPlaying = hasAnim ? Boolean(anim?.playing) : Boolean(gn?.playing);
+  const hasFluid = Boolean(fl && fl.domainCount > 0);
+  const isPlaying = hasAnim ? Boolean(anim?.playing) : hasFluid ? Boolean(fl?.playing) : Boolean(gn?.playing);
   if (isPlaying) {
     pbScene.pauseAnimations();
     btnAnimPlay.textContent = 'Play';
@@ -952,6 +988,15 @@ btnAnimPlay.addEventListener('click', () => {
   }
 });
 
+btnFluidSolver.addEventListener('click', () => {
+  const fl = pbScene.getFluidController();
+  if (!fl || fl.domainCount === 0) return;
+  const next = fl.solverMethod === 'APIC' ? 'FLIP' : 'APIC';
+  pbScene.setFluidSolver(next, false);
+  btnFluidSolver.textContent = `Solver: ${next}`;
+  showToast(`Switched liquid solver to ${next}`);
+});
+
 btnSimImpulse.addEventListener('click', () => {
   pbScene.impulseSimulation(2.4);
   showToast('Applied impulse to Simulation Zone controller');
@@ -959,7 +1004,8 @@ btnSimImpulse.addEventListener('click', () => {
 
 btnSimReset.addEventListener('click', () => {
   pbScene.resetSimulation();
-  showToast('Simulation Zone reset');
+  pbScene.resetFluidSimulation();
+  showToast('Simulation reset to frame 1');
 });
 
 animSelect.addEventListener('change', () => {

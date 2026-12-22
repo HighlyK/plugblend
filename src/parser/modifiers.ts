@@ -1426,6 +1426,89 @@ function evaluateParticleSystemModifier(
  * `Subsurf`, `Displace`, `SimpleDeform`, `Weld`, `WeightedNormal`, `ParticleSystem`,
  * and `NodesModifierData` full Geometry Nodes DAG evaluation).
  */
+/**
+ * Pure-TS Laplacian Smooth Modifier (`SmoothModifierData`).
+ * Iteratively averages each vertex toward its mesh neighbors along enabled X/Y/Z axes,
+ * honoring optional vertex-group weight masks (`defgrp_name`).
+ */
+function applySmoothModifier(
+  mesh: RawMeshData,
+  mod: StructReader,
+  obj: BlendObjectData,
+): RawMeshData {
+  const fac = mod.float('fac', 0.5);
+  const repeat = Math.max(0, Math.min(30, mod.int('repeat', 1)));
+  if (repeat === 0 || Math.abs(fac) < 1e-6 || mesh.totVert === 0 || mesh.totPoly === 0) {
+    return mesh;
+  }
+  const flag = mod.int('flag', 14);
+  // Blender DNA_modifier_types.h: MOD_SMOOTH_X=2, MOD_SMOOTH_Y=4, MOD_SMOOTH_Z=8
+  const useX = (flag & 2) !== 0 || (flag & 14) === 0;
+  const useY = (flag & 4) !== 0 || (flag & 14) === 0;
+  const useZ = (flag & 8) !== 0 || (flag & 14) === 0;
+
+  const vgroupName = mod.string('defgrp_name');
+  const vMask = vgroupName ? getVertexGroupMask(mesh, obj, vgroupName) : null;
+
+  const tv = mesh.totVert;
+  const pos = new Float32Array(mesh.positionsBlender);
+  const accum = new Float32Array(tv * 3);
+  const counts = new Uint32Array(tv);
+
+  const edgeA: number[] = [];
+  const edgeB: number[] = [];
+  for (let p = 0; p < mesh.totPoly; p++) {
+    const start = mesh.polyLoopStarts[p];
+    const count = mesh.polyLoopCounts[p];
+    for (let k = 0; k < count; k++) {
+      const a = mesh.loopVerts[start + k];
+      const b = mesh.loopVerts[start + ((k + 1) % count)];
+      if (a >= 0 && b >= 0 && a < tv && b < tv && a !== b) {
+        edgeA.push(a);
+        edgeB.push(b);
+      }
+    }
+  }
+  if (edgeA.length === 0) return mesh;
+
+  const clampedFac = Math.max(-2, Math.min(2, fac));
+  for (let it = 0; it < repeat; it++) {
+    accum.fill(0);
+    counts.fill(0);
+    for (let e = 0; e < edgeA.length; e++) {
+      const a = edgeA[e];
+      const b = edgeB[e];
+      const oa = a * 3;
+      const ob = b * 3;
+      accum[oa] += pos[ob];
+      accum[oa + 1] += pos[ob + 1];
+      accum[oa + 2] += pos[ob + 2];
+      counts[a]++;
+      accum[ob] += pos[oa];
+      accum[ob + 1] += pos[oa + 1];
+      accum[ob + 2] += pos[oa + 2];
+      counts[b]++;
+    }
+    for (let v = 0; v < tv; v++) {
+      const c = counts[v];
+      if (c === 0) continue;
+      const w = vMask ? clampedFac * vMask[v] : clampedFac;
+      if (Math.abs(w) < 1e-6) continue;
+      const o = v * 3;
+      const invC = 1 / c;
+      if (useX) pos[o] += w * (accum[o] * invC - pos[o]);
+      if (useY) pos[o + 1] += w * (accum[o + 1] * invC - pos[o + 1]);
+      if (useZ) pos[o + 2] += w * (accum[o + 2] * invC - pos[o + 2]);
+    }
+  }
+
+  return {
+    ...mesh,
+    positionsBlender: pos,
+    legacyNormalsBlender: null,
+  };
+}
+
 export function evaluateObjectModifiers(
   file: BlendFile,
   obj: BlendObjectData,
@@ -1545,6 +1628,17 @@ export function evaluateObjectModifiers(
         evaluatedCount++;
         if (modInfo) modInfo.evaluated = true;
         break;
+      case 'SmoothModifierData':
+        current = applySmoothModifier(current, mr, obj);
+        modified = true;
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'CollisionModifierData':
+        // Handled dynamically by PhysicsController / FluidController collision solvers
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
       case 'WeightedNormalModifierData':
         // Area-weighted vertex normals are computed directly in `buildMeshFromRaw`
         current = { ...current, legacyNormalsBlender: null };
@@ -1652,6 +1746,12 @@ export function evaluateObjectModifiers(
         break;
       }
       case 'ArmatureModifierData':
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'FluidModifierData':
+      case 'FluidsimModifierData':
+        // Evaluated dynamically by `extractSceneFluidSimulations` + real-time `FluidSolver` / `FluidController`
+        evaluatedCount++;
         if (modInfo) modInfo.evaluated = true;
         break;
       default:

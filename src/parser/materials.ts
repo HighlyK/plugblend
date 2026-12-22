@@ -961,6 +961,63 @@ function evaluateShaderTree(
       return;
     }
 
+    if (node.idname === 'ShaderNodeEeveeSpecular') {
+      const baseColor = evalColorSocket(findInput(node, ['Base Color']));
+      mat.missingExternalTextures.push(...baseColor.missingPaths);
+      if (baseColor.texture) {
+        mat.baseColorTexture = baseColor.texture;
+        mat.baseColorTransform = baseColor.transform;
+        mat.baseColorFactor = [1, 1, 1, 1];
+      } else if (baseColor.color) {
+        mat.baseColorFactor = [
+          clamp01(baseColor.color[0]),
+          clamp01(baseColor.color[1]),
+          clamp01(baseColor.color[2]),
+          1.0,
+        ];
+      }
+
+      const roughness = evalScalarSocket(findInput(node, ['Roughness']));
+      mat.missingExternalTextures.push(...roughness.missingPaths);
+      if (roughness.texture) {
+        mat.roughnessTexture = roughness.texture;
+        mat.roughnessFactor = 1.0;
+      } else if (roughness.value !== null) {
+        mat.roughnessFactor = clamp01(roughness.value);
+      }
+
+      const specCol = evalColorSocket(findInput(node, ['Specular']));
+      if (specCol.color) {
+        const specLum = Math.max(specCol.color[0], specCol.color[1], specCol.color[2]);
+        mat.specularFactor = clamp01(specLum * 4.0 + 0.35);
+      }
+
+      const transp = evalScalarSocket(findInput(node, ['Transparency']));
+      if (transp.value !== null && transp.value > 0.001) {
+        mat.baseColorFactor[3] = clamp01(1 - transp.value);
+        if (mat.alphaMode === 'OPAQUE') mat.alphaMode = 'BLEND';
+      }
+
+      const emis = evalColorSocket(findInput(node, ['Emissive Color']));
+      if (emis.color && (emis.color[0] > 1e-4 || emis.color[1] > 1e-4 || emis.color[2] > 1e-4)) {
+        mat.emissiveFactor = [clamp01(emis.color[0]), clamp01(emis.color[1]), clamp01(emis.color[2])];
+        mat.emissiveStrength = 1.0;
+      }
+
+      const cc = evalScalarSocket(findInput(node, ['Clear Coat']));
+      if (cc.value !== null && cc.value > 0.001) mat.clearcoatFactor = clamp01(cc.value);
+      const ccR = evalScalarSocket(findInput(node, ['Clear Coat Roughness']));
+      if (ccR.value !== null) mat.clearcoatRoughness = clamp01(ccR.value);
+
+      const normal = evalNormalSocket(findInput(node, ['Normal']));
+      mat.missingExternalTextures.push(...normal.missingPaths);
+      if (normal.texture) {
+        mat.normalTexture = normal.texture;
+        mat.normalScale = normal.scale;
+      }
+      return;
+    }
+
     if (node.idname === 'ShaderNodeEmission') {
       const col = evalColorSocket(findInput(node, ['Color']));
       const str = evalScalarSocket(findInput(node, ['Strength']));

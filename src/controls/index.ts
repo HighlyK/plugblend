@@ -10,6 +10,10 @@ export {
   samplePolyline,
 } from './ConstraintSolver.js';
 export {
+  FluidController,
+  type FluidControllerOptions,
+} from './FluidController.js';
+export {
   GeoNodesController,
   yUpMatrixToBlender,
   type GeoNodesControllerOptions,

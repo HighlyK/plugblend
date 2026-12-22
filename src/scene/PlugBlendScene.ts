@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import { AnimationController, type PlayAnimationOptions } from '../controls/AnimationController.js';
 import { ConstraintSolver } from '../controls/ConstraintSolver.js';
+import { FluidController } from '../controls/FluidController.js';
 import { GeoNodesController } from '../controls/GeoNodesController.js';
 import { OrbitController } from '../controls/OrbitController.js';
 import { PhysicsController } from '../controls/PhysicsController.js';
@@ -21,6 +22,7 @@ import type {
   BlendSource,
   BlendWorkerParserOptions,
   FeatureFlags,
+  FluidSolverMethod,
   LoadProgressEvent,
   ParsedBlendScene,
   PerformanceConfig,
@@ -226,6 +228,7 @@ export class PlugBlendScene {
   private lastLoadedAsset: LoadedBlendAsset | null = null;
   private animationController: AnimationController | null = null;
   private geoNodesController: GeoNodesController | null = null;
+  private fluidController: FluidController | null = null;
   private constraintSolver: ConstraintSolver | null = null;
   private physicsController: PhysicsController | null = null;
   private scrollSyncController: ScrollSyncController | null = null;
@@ -733,11 +736,13 @@ export class PlugBlendScene {
   pauseAnimations(): void {
     this.animationController?.pause();
     this.geoNodesController?.pause();
+    this.fluidController?.pause();
   }
 
   resumeAnimations(): void {
     this.animationController?.resume();
     this.geoNodesController?.play();
+    this.fluidController?.play();
     this.requestRender();
   }
 
@@ -749,6 +754,28 @@ export class PlugBlendScene {
 
   getGeoNodesController(): GeoNodesController | null {
     return this.geoNodesController;
+  }
+
+  getFluidController(): FluidController | null {
+    return this.fluidController;
+  }
+
+  /** Switches active Blender liquid simulations between `'APIC'` and `'FLIP'` solvers live. */
+  setFluidSolver(method: FluidSolverMethod, reset = false): void {
+    this.fluidController?.setSolverMethod(method, reset);
+    this.requestRender();
+  }
+
+  /** Resets all active liquid simulations back to frame 1. */
+  resetFluidSimulation(): void {
+    this.fluidController?.reset();
+    this.requestRender();
+  }
+
+  /** Deterministically advances (or resets & advances) active liquid simulations to `frame`. */
+  stepFluidToFrame(frame: number): void {
+    this.fluidController?.stepToFrame(frame);
+    this.requestRender();
   }
 
   /** Applies an interactive impulse to live Simulation Zone controllers (e.g. Jiggly Pudding `Empty`). */
@@ -1049,6 +1076,35 @@ export class PlugBlendScene {
       this.geoNodesController.physicsEnabled = this.features.isEnabled('physics');
     }
 
+    // Hydrate live Mantaflow / Elbeem Liquid Physics Controller (3D FLIP / APIC + Surface Nets!)
+    const fluidSims = (built.sceneDescriptor.fluidSimulations ?? []).filter((s) => s.domainType === 'LIQUID');
+    if (fluidSims.length > 0) {
+      const materialsById = new Map(parsed.materials.map((m) => [m.id, m]));
+      const imagesById = new Map(parsed.images.map((i) => [i.id, i]));
+      this.fluidController = await FluidController.create({
+        root: built.root,
+        objectsByName: built.objectsByName,
+        simulations: fluidSims,
+        timeline: built.sceneDescriptor.timeline,
+        materialBuilder: built.materialBuilder,
+        materialsById,
+        imagesById,
+        castShadows: shadowsActive,
+        onMeshesUpdated: (meshes) => {
+          for (const m of meshes) {
+            this.originalMaterials.set(m, m.material);
+            if (this.shadingMode !== 'pbr') {
+              if (this.shadingMode === 'clay') m.material = this.clayMaterial;
+              else if (this.shadingMode === 'normals') m.material = this.normalMaterial;
+              else if (this.shadingMode === 'wireframe') this.setWireframeFlag(m.material, true);
+            }
+          }
+        },
+      });
+      this.fluidController.physicsEnabled = this.features.isEnabled('physics');
+      this.fluidController.animationsEnabled = this.features.isEnabled('animations');
+    }
+
     // Attach any registered AnimationRigAdapter extension runtimes
     for (const adapter of this.extensions.getAnimationRigAdapters()) {
       const ctx = {
@@ -1087,8 +1143,18 @@ export class PlugBlendScene {
     // Auto-frame bounding box with orbit camera (matching Blender's active camera composition when available!)
     if (this.autoFrame) {
       this.setCamera('orbit');
-      const fullBounds = new THREE.Box3().setFromObject(built.root);
+      let fullBounds = new THREE.Box3().setFromObject(built.root);
       built.streamingManager?.expandBounds(fullBounds);
+      // On liquid scenes (which often include giant studio floor planes or underground dummy cubes),
+      // anchor the camera pivot cleanly on the active liquid domain(s)!
+      if (this.fluidController && this.fluidController.domainCount > 0) {
+        const fluidBounds = new THREE.Box3();
+        for (const lm of this.fluidController.getLiquidMeshes()) {
+          lm.updateMatrixWorld(true);
+          fluidBounds.expandByObject(lm);
+        }
+        if (!fluidBounds.isEmpty()) fullBounds = fluidBounds;
+      }
       if (built.activeBlendCamera) {
         this.orbitController.alignToCamera(built.activeBlendCamera, fullBounds);
       } else {
@@ -1142,6 +1208,8 @@ export class PlugBlendScene {
     this.animationController = null;
     this.geoNodesController?.dispose();
     this.geoNodesController = null;
+    this.fluidController?.dispose();
+    this.fluidController = null;
     this.constraintSolver = null;
     this.physicsController = null;
     this.postProcessing?.dispose();
@@ -1164,6 +1232,7 @@ export class PlugBlendScene {
     this.features.onFeature('shadows', (enabled) => {
       this.performance.setShadowsFeatureEnabled(enabled);
       this.geoNodesController?.setShadowsEnabled(enabled);
+      this.fluidController?.setShadowsEnabled(enabled);
       this.modelRoot.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.castShadow = enabled;
@@ -1207,6 +1276,9 @@ export class PlugBlendScene {
       }
       if (this.geoNodesController) {
         this.geoNodesController.physicsEnabled = enabled;
+      }
+      if (this.fluidController) {
+        this.fluidController.physicsEnabled = enabled;
       }
     });
 
@@ -1340,6 +1412,10 @@ export class PlugBlendScene {
 
     if (this.geoNodesController) {
       this.geoNodesController.update(delta);
+    }
+
+    if (this.fluidController) {
+      this.fluidController.update(delta);
     }
 
     if (this.rigRuntimes.length > 0 && this.features.isEnabled('animations')) {

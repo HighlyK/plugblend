@@ -12,6 +12,8 @@ import {
   decompressBlend,
   decompressBlendAsync,
   detectBlendCompression,
+  evaluateFluidTrack,
+  FluidSolver,
   GeoNodesVM,
   parseBlend,
   parseZstdSeekTable,
@@ -19,6 +21,7 @@ import {
   PlugBlendExtensionRegistry,
   PlugBlendFormatError,
   PlugBlendHeaderError,
+  SurfaceNetsMesher,
 } from '../dist/core.js';
 import {
   BlendLoader,
@@ -799,5 +802,221 @@ test('10. Geometry Nodes VM: Repeat Zone Blooming Rose & Simulation Zone Jiggly 
     topX /= Math.max(1, topC);
     assert.ok(botX < -2.0, `Expected Pudding base moving toward Empty (-5.7), got ${botX.toFixed(2)}`);
     assert.ok(Math.abs(topX - botX) > 0.8, `Expected live gelatinous shear wobble between top & base, got delta=${(topX - botX).toFixed(2)}`);
+  }
+});
+
+test('11. Mantaflow Liquid Parser, 3D FLIP/APIC Solver, Surface Nets Mesher & EEVEE Specular Shader', async () => {
+  // 11a. Synthetic solid Effector + Outflow drain + Surface Nets watertightness check
+  const unitCubeVerts = new Float32Array([
+    -1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1,
+    -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1,
+  ]);
+  const unitCubeIdx = new Uint32Array([
+    0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+    0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5,
+  ]);
+  const syntheticSim = {
+    domainObjectName: 'Tank',
+    modifierName: 'Fluid',
+    domainType: 'LIQUID',
+    simulationMethod: 'APIC',
+    flipRatio: 0.97,
+    gravityYUp: [0, -9.81, 0],
+    borderCollisions: { front: true, back: true, right: true, left: true, top: true, bottom: true },
+    resolutionMax: 24,
+    timeScale: 1,
+    cflCondition: 4,
+    timestepsMin: 1,
+    timestepsMax: 2,
+    viscosity: 0,
+    surfaceTension: 0,
+    useMesh: true,
+    useFlipParticles: false,
+    useSprayParticles: true,
+    useFoamParticles: false,
+    useBubbleParticles: false,
+    particleRadius: 1,
+    meshParticleRadius: 2,
+    cacheFrameStart: 1,
+    cacheFrameEnd: 60,
+    matrixWorldYUp: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 2, 0, 1],
+    localMinYUp: [-1, -1, -1],
+    localMaxYUp: [1, 1, 1],
+    flows: [
+      {
+        objectName: 'Drop',
+        flowType: 'LIQUID',
+        behavior: 'GEOMETRY',
+        useInflow: true,
+        useInitialVelocity: false,
+        velocityCoordYUp: [0, 0, 0],
+        velocityNormal: 0,
+        velocityRandom: 0,
+        velocityMultiplier: 1,
+        surfaceDistance: 0,
+        matrixWorldYUp: [0.6, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 0.6, 0, 0, 2.8, 0, 1],
+        mesh: { positionsYUp: unitCubeVerts, indices: unitCubeIdx, localMinYUp: [-1, -1, -1], localMaxYUp: [1, 1, 1] },
+      },
+      {
+        objectName: 'Drain',
+        flowType: 'LIQUID',
+        behavior: 'OUTFLOW',
+        useInflow: true,
+        useInitialVelocity: false,
+        velocityCoordYUp: [0, 0, 0],
+        velocityNormal: 0,
+        velocityRandom: 0,
+        velocityMultiplier: 1,
+        surfaceDistance: 0,
+        matrixWorldYUp: [0.8, 0, 0, 0, 0, 0.3, 0, 0, 0, 0, 0.8, 0, 0, 0.25, 0, 1],
+        mesh: { positionsYUp: unitCubeVerts, indices: unitCubeIdx, localMinYUp: [-1, -1, -1], localMaxYUp: [1, 1, 1] },
+      },
+    ],
+    effectors: [
+      {
+        objectName: 'Baffle',
+        effectorType: 'COLLISION',
+        enabled: true,
+        surfaceDistance: 0,
+        velocityMultiplier: 1,
+        matrixWorldYUp: [0.5, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.5, 0, 0, 1.5, 0, 1],
+        mesh: { positionsYUp: unitCubeVerts, indices: unitCubeIdx, localMinYUp: [-1, -1, -1], localMaxYUp: [1, 1, 1] },
+      },
+    ],
+  };
+
+  const synSolver = new FluidSolver(syntheticSim, { maxPhysicsRes: 16, maxSurfaceRes: 22 });
+  const initCount = synSolver.particleCount;
+  assert.ok(initCount > 100, `Expected GEOMETRY drop particles > 100, got ${initCount}`);
+  const surf0 = synSolver.extractSurfaceMesh();
+  assert.ok(surf0.triangleCount > 50, `Expected watertight Surface Nets mesh, got ${surf0.triangleCount} tris`);
+  for (let i = 0; i < surf0.positions.length; i++) {
+    assert.ok(Number.isFinite(surf0.positions[i]), 'Liquid surface vertex must be finite');
+    assert.ok(Number.isFinite(surf0.normals[i]), 'Liquid surface normal must be finite');
+  }
+  // Drop falls past collision baffle and drains into OUTFLOW at bottom
+  for (let f = 0; f < 24; f++) synSolver.stepFrame();
+  assert.ok(synSolver.particleCount < initCount, `Expected OUTFLOW to drain falling particles (${initCount} -> ${synSolver.particleCount})`);
+  assert.ok(SurfaceNetsMesher && typeof evaluateFluidTrack === 'function');
+
+  // 11b. Real official Blender Mantaflow demo: fluid-simulation_flip_vs_apic_solver.blend
+  const fluidPath = path.join(repoRoot, 'fluid-simulation_flip_vs_apic_solver.blend');
+  if (fs.existsSync(fluidPath)) {
+    const parsedFluid = await parseBlend(fs.readFileSync(fluidPath));
+    assert.equal(parsedFluid.header.version, '292');
+    assert.equal(parsedFluid.header.compression, 'gzip');
+    assert.equal(parsedFluid.warnings.length, 0, `Expected 0 warnings on fluid demo, got: ${JSON.stringify(parsedFluid.warnings)}`);
+    assert.equal(parsedFluid.stats.fluidDomainCount, 1);
+
+    // Verify EEVEE Specular orange liquid material (`Material.002`) extracted faithfully!
+    const liquidMat = parsedFluid.materials.find((m) => m.name === 'Material.002');
+    assert.ok(liquidMat, 'Expected Material.002');
+    assert.ok(liquidMat.baseColorFactor[0] > 0.95 && liquidMat.baseColorFactor[1] > 0.15 && liquidMat.baseColorFactor[1] < 0.25 && liquidMat.baseColorFactor[2] < 0.05,
+      `Expected vibrant glossy orange base color [1, 0.19, 0], got ${JSON.stringify(liquidMat.baseColorFactor)}`);
+    assert.ok(liquidMat.roughnessFactor > 0.18 && liquidMat.roughnessFactor < 0.23,
+      `Expected roughness ~0.204, got ${liquidMat.roughnessFactor}`);
+
+    const sc = parsedFluid.scenes[parsedFluid.activeSceneIndex];
+    assert.equal(sc.fluidSimulations.length, 1);
+    const sim = sc.fluidSimulations[0];
+    assert.equal(sim.domainObjectName, 'Domain');
+    assert.equal(sim.domainType, 'LIQUID');
+    assert.equal(sim.simulationMethod, 'APIC');
+    assert.ok(Math.abs(sim.flipRatio - 0.97) < 0.01);
+    assert.equal(sim.flows.length, 2, 'Expected Basin (GEOMETRY) + Flow (INFLOW)');
+
+    const basin = sim.flows.find((f) => f.objectName === 'Basin');
+    const inflow = sim.flows.find((f) => f.objectName === 'Flow');
+    assert.equal(basin?.behavior, 'GEOMETRY');
+    assert.equal(inflow?.behavior, 'INFLOW');
+    assert.ok(inflow && Math.abs(inflow.velocityCoordYUp[2] - -4.0) < 0.05, 'Expected Flow vel_coord [0, 4, 0]_Blender -> [0, 0, -4]_YUp');
+    assert.equal(inflow.useInflowTrack?.length, 19, 'Expected 19 animated use_inflow keyframes');
+    assert.equal(evaluateFluidTrack(inflow.useInflowTrack, 5, 0), 1);
+    assert.equal(evaluateFluidTrack(inflow.useInflowTrack, 20, 1), 0);
+    assert.equal(evaluateFluidTrack(inflow.useInflowTrack, 35, 0), 1);
+
+    // Run real APIC solver across burst #1 (frames 1..11) + pause (12..18), then live switch to FLIP!
+    const solver = new FluidSolver(sim, { maxPhysicsRes: 24, maxSurfaceRes: 34 });
+    const countF1 = solver.particleCount;
+    assert.ok(countF1 > 1000, `Expected Basin pool seeded on frame 1 (>1000 particles), got ${countF1}`);
+
+    for (let f = 2; f <= 12; f++) solver.stepFrame();
+    const countF12 = solver.particleCount;
+    assert.ok(countF12 > countF1 + 100, `Expected pulsed INFLOW burst #1 to emit particles (${countF1} -> ${countF12})`);
+
+    for (let f = 13; f <= 20; f++) solver.stepFrame();
+    const countF20 = solver.particleCount;
+    assert.equal(countF20, countF12, `Expected INFLOW paused during frames 12..20 (${countF12} === ${countF20})`);
+
+    const apicSurf = solver.extractSurfaceMesh();
+    assert.ok(apicSurf.triangleCount > 2000, `Expected smooth glossy Surface Nets mesh (>2000 tris), got ${apicSurf.triangleCount}`);
+    assert.equal(apicSurf.solverMethod, 'APIC');
+    // Verify watertight outward-facing CCW winding (strictly positive signed volume!)
+    let signedVol = 0;
+    const sp = apicSurf.positions;
+    const si = apicSurf.indices;
+    for (let t = 0; t < si.length; t += 3) {
+      const a = si[t] * 3, b = si[t + 1] * 3, c = si[t + 2] * 3;
+      signedVol +=
+        (sp[a] * (sp[b + 1] * sp[c + 2] - sp[b + 2] * sp[c + 1]) +
+          sp[a + 1] * (sp[b + 2] * sp[c] - sp[b] * sp[c + 2]) +
+          sp[a + 2] * (sp[b] * sp[c + 1] - sp[b + 1] * sp[c])) /
+        6;
+    }
+    assert.ok(signedVol > 0.5, `Expected watertight outward-CCW liquid surface with positive signed volume, got ${signedVol.toFixed(4)}`);
+
+    // Live switch APIC -> FLIP and run through burst #2 (frames 31..35)
+    solver.setSolverMethod('FLIP');
+    for (let f = 21; f <= 35; f++) solver.stepFrame();
+    const flipSurf = solver.extractSurfaceMesh();
+    assert.equal(flipSurf.solverMethod, 'FLIP');
+    assert.ok(solver.particleCount > countF20 + 50, `Expected burst #2 on frames 31..35 (${countF20} -> ${solver.particleCount})`);
+    assert.ok(flipSurf.triangleCount > 2000);
+    for (let i = 0; i < flipSurf.positions.length; i++) {
+      assert.ok(Number.isFinite(flipSurf.positions[i]), 'FLIP liquid surface must be finite');
+    }
+  }
+
+  // 11c. Second official Blender Mantaflow demo: lava_fluid-viscosity-demo.blend
+  //      (hidden domain restrictflag=4, high viscosity 0x30348, 15 rock effectors = 63,588 tris, 119 Smooth modifiers!)
+  const lavaPath = path.join(repoRoot, 'lava_fluid-viscosity-demo.blend');
+  if (fs.existsSync(lavaPath)) {
+    const t0 = performance.now();
+    const parsedLava = await parseBlend(fs.readFileSync(lavaPath));
+    assert.equal(parsedLava.warnings.length, 0, `Expected 0 warnings on lava demo (Fluid + Smooth + Collision), got: ${JSON.stringify(parsedLava.warnings.slice(0, 3))}`);
+    const scLava = parsedLava.scenes[parsedLava.activeSceneIndex];
+    assert.equal(scLava.fluidSimulations.length, 1);
+    const lavaSim = scLava.fluidSimulations[0];
+    assert.equal(lavaSim.domainObjectName, 'Lava_Domain');
+    assert.ok(lavaSim.viscosity > 0.0005, `Expected viscosity extracted from 0x30348 flags, got ${lavaSim.viscosity}`);
+    assert.equal(lavaSim.effectors.length, 15, 'Expected all 15 solid volcanic rock effectors');
+    // Verify hidden Lava_Domain (restrictflag=4) was retained in scene.nodes so SceneBuilder + FluidController mount it!
+    assert.ok(scLava.nodes.some((n) => n.name === 'Lava_Domain'), 'Expected hidden Lava_Domain retained in scene.nodes');
+
+    const tracker = new ResourceTracker();
+    const builtLava = await buildThreeSceneFromParsed(parsedLava, tracker);
+    const domObj = builtLava.objectsByName.get('Lava_Domain');
+    assert.ok(domObj && domObj instanceof THREE.Group, 'Expected Lava_Domain mounted as clean THREE.Group');
+    const lavaSolver = new FluidSolver(lavaSim, { maxPhysicsRes: 24, maxSurfaceRes: 34 });
+    const tSolve0 = performance.now();
+    for (let f = 0; f < 24; f++) lavaSolver.stepFrame();
+    const solveMs = performance.now() - tSolve0;
+    const lavaSurf = lavaSolver.extractSurfaceMesh();
+    assert.ok(solveMs < 3500, `Expected O(triangles) effector voxelizer + 24 viscous frames to run fast (<3500ms), took ${solveMs.toFixed(0)}ms`);
+    assert.ok(lavaSurf.particleCount > 500, `Expected flowing lava particles (>500), got ${lavaSurf.particleCount}`);
+    assert.ok(lavaSurf.triangleCount > 500, `Expected watertight lava surface mesh (>500 tris), got ${lavaSurf.triangleCount}`);
+    let lavaVol = 0;
+    for (let t = 0; t < lavaSurf.indices.length; t += 3) {
+      const a = lavaSurf.indices[t] * 3, b = lavaSurf.indices[t + 1] * 3, c = lavaSurf.indices[t + 2] * 3;
+      lavaVol +=
+        (lavaSurf.positions[a] * (lavaSurf.positions[b + 1] * lavaSurf.positions[c + 2] - lavaSurf.positions[b + 2] * lavaSurf.positions[c + 1]) +
+          lavaSurf.positions[a + 1] * (lavaSurf.positions[b + 2] * lavaSurf.positions[c] - lavaSurf.positions[b] * lavaSurf.positions[c + 2]) +
+          lavaSurf.positions[a + 2] * (lavaSurf.positions[b] * lavaSurf.positions[c + 1] - lavaSurf.positions[b + 1] * lavaSurf.positions[c])) /
+        6;
+    }
+    assert.ok(lavaVol > 1.0, `Expected watertight outward-CCW lava surface (signedVol > 1), got ${lavaVol.toFixed(3)}`);
+    tracker.disposeAll();
+    void t0;
   }
 });

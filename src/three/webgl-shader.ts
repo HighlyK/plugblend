@@ -356,8 +356,17 @@ export function applyProceduralShaderToStandardMaterial(
     'normalize(vec3(vBlendWorldNormal.x, -vBlendWorldNormal.z, vBlendWorldNormal.y) * (gl_FrontFacing ? 1.0 : -1.0))';
   const BLENDER_WORLD_POS = 'vec3(vBlendWorldPos.x, -vBlendWorldPos.z, vBlendWorldPos.y)';
   const BLENDER_LOCAL_POS = 'vec3(vBlendLocalPos.x, -vBlendLocalPos.z, vBlendLocalPos.y)';
+  const BLENDER_GENERATED_POS = `(${BLENDER_LOCAL_POS} * 0.5 + 0.5)`;
   const BLENDER_INCOMING = 'normalize(vec3(cameraPosition.x - vBlendWorldPos.x, -(cameraPosition.z - vBlendWorldPos.z), cameraPosition.y - vBlendWorldPos.y))';
   const BLENDER_UV3 = 'vec3(vBlendUv.x, 1.0 - vBlendUv.y, 0.0)';
+
+  /** Implicit coordinate input for procedural/image texture `Vector` sockets (defaults to Generated/UV when unlinked, never `[0,0,0]`). */
+  const emitTexCoord = (node: ProceduralNodeIR, fallbackExpr = BLENDER_GENERATED_POS): string => {
+    const { link } = getInput(node, ['Vector'], 0);
+    if (!link) return fallbackExpr;
+    const res = resolveLink(link);
+    return res ? emitNodeVec(res.src, res.fromSocket) : fallbackExpr;
+  };
 
   const emitVec = (
     node: ProceduralNodeIR,
@@ -677,7 +686,7 @@ export function applyProceduralShaderToStandardMaterial(
               const w = emitFloat(src, ['W'], 0.0, 1);
               return `bwFbmNoise(vec3((${w}) * (${sc}), 0.37, 0.71))`;
             }
-            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const c = emitTexCoord(src, BLENDER_GENERATED_POS);
             if (src.noiseDimensions === 4) {
               const w = emitFloat(src, ['W'], 0.0, 1);
               return `bwFbmNoise((${c}) * (${sc}) + vec3(${w}) * vec3(0.713, 1.137, 0.419))`;
@@ -685,16 +694,16 @@ export function applyProceduralShaderToStandardMaterial(
             return `bwFbmNoise((${c}) * (${sc}))`;
           }
           case 'ShaderNodeTexWhiteNoise': {
-            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const c = emitTexCoord(src, BLENDER_GENERATED_POS);
             return `bwHash3(${c})`;
           }
           case 'ShaderNodeTexVoronoi': {
-            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const c = emitTexCoord(src, BLENDER_GENERATED_POS);
             const sc = emitFloat(src, ['Scale'], 5.0, 2);
             return `clamp(bwVoronoi((${c}) * (${sc})), 0.0, 1.0)`;
           }
           case 'ShaderNodeTexWave': {
-            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const c = emitTexCoord(src, BLENDER_GENERATED_POS);
             const sc = emitFloat(src, ['Scale'], 5.0, 1);
             const dist = emitFloat(src, ['Distortion'], 0.0, 2);
             const phase = emitFloat(src, ['Phase Offset'], 0.0, 6);
@@ -702,19 +711,19 @@ export function applyProceduralShaderToStandardMaterial(
             return `(sin((${coord}) * (${sc}) * 6.2831853 + (${phase}) + (${dist}) * bwFbmNoise((${c}) * 2.0) * 6.2831853) * 0.5 + 0.5)`;
           }
           case 'ShaderNodeTexChecker': {
-            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const c = emitTexCoord(src, BLENDER_GENERATED_POS);
             const sc = emitFloat(src, ['Scale'], 5.0, 3);
-            return `mod(dot(floor((${c}) * (${sc})), vec3(1.0)), 2.0)`;
+            return `mod(dot(floor(((${c}) + vec3(0.00073)) * (${sc})), vec3(1.0)), 2.0)`;
           }
           case 'ShaderNodeTexGradient': {
-            const c = emitVec(src, ['Vector'], BLENDER_LOCAL_POS, 0);
+            const c = emitTexCoord(src, BLENDER_GENERATED_POS);
             const gt = src.gradientType ?? 0;
             return `bwGradient(${c}, ${gt})`;
           }
           case 'ShaderNodeTexImage': {
             const uTex = ensureImageUniform(src.imageId);
             if (!uTex) return fLit(fallback);
-            const coord = emitVec(src, ['Vector'], BLENDER_UV3, 0);
+            const coord = emitTexCoord(src, BLENDER_UV3);
             if (matchSocketName(src, fromSocket, 'Alpha')) {
               return `texture2D(${uTex}, vec2((${coord}).x, 1.0 - (${coord}).y)).a`;
             }
@@ -729,7 +738,7 @@ export function applyProceduralShaderToStandardMaterial(
             return `pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), max(0.05, 1.0 - clamp(${blend}, 0.0, 0.99)) * 4.0)`;
           }
           case 'ShaderNodeAmbientOcclusion':
-            return '1.0';
+            return `clamp(0.42 + 0.40 * dot(normalize(vBlendWorldNormal), vec3(0.0, 1.0, 0.0)) + 0.28 * (bwFbmNoise(${BLENDER_LOCAL_POS} * 2.5) - 0.5), 0.0, 1.0)`;
           case 'ShaderNodeMapRange': {
             const val = emitFloat(src, ['Value'], 0, 0);
             const fMin = emitFloat(src, ['From Min'], 0, 1);
@@ -867,7 +876,7 @@ export function applyProceduralShaderToStandardMaterial(
           case 'ShaderNodeTexImage': {
             const uTex = ensureImageUniform(src.imageId);
             if (!uTex) return v3Lit(fallback[0], fallback[1], fallback[2]);
-            const coord = emitVec(src, ['Vector'], BLENDER_UV3, 0);
+            const coord = emitTexCoord(src, BLENDER_UV3);
             return `texture2D(${uTex}, vec2((${coord}).x, 1.0 - (${coord}).y)).rgb`;
           }
           case 'ShaderNodeVectorMath':
@@ -938,10 +947,15 @@ export function applyProceduralShaderToStandardMaterial(
             const ct = emitFloat(src, ['Contrast'], 0.0, 2);
             return `max(((${c}) - 0.5) * (1.0 + (${ct})) + 0.5 + (${br}), vec3(0.0))`;
           }
+          case 'ShaderNodeTexChecker': {
+            const fac = emitNodeFloat(src, 'Fac', 0.5);
+            const c1 = emitColor(src, ['Color1'], [0.8, 0.8, 0.8], 1);
+            const c2 = emitColor(src, ['Color2'], [0.2, 0.2, 0.2], 2);
+            return `mix(${c1}, ${c2}, step(0.5, ${fac}))`;
+          }
           case 'ShaderNodeTexNoise':
           case 'ShaderNodeTexVoronoi':
           case 'ShaderNodeTexWave':
-          case 'ShaderNodeTexChecker':
           case 'ShaderNodeTexGradient':
           case 'ShaderNodeMath':
           case 'ShaderNodeMapRange':
@@ -1020,6 +1034,21 @@ export function applyProceduralShaderToStandardMaterial(
         metallic: '0.0',
         alpha: '0.0',
         hasAlpha: true,
+        isEmissiveOnly: false,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeEeveeSpecular') {
+      const transpLink = getInput(node, ['Transparency'], 4).link;
+      const transpExpr = emitFloat(node, ['Transparency'], 0.0, 4);
+      const hasTransp = Boolean(transpLink) || (typeof getInput(node, ['Transparency'], 4).sock?.defaultValue === 'number' && (getInput(node, ['Transparency'], 4).sock!.defaultValue as number) > 0.001);
+      return {
+        albedo: emitColor(node, ['Base Color'], [0.8, 0.8, 0.8], 0),
+        emissive: emitColor(node, ['Emissive Color'], [0, 0, 0], 3),
+        roughness: `clamp(${emitFloat(node, ['Roughness'], 0.2, 2)}, 0.04, 1.0)`,
+        metallic: '0.0',
+        alpha: hasTransp ? `clamp(1.0 - (${transpExpr}), 0.0, 1.0)` : '1.0',
+        hasAlpha: hasTransp,
         isEmissiveOnly: false,
       };
     }

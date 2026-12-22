@@ -43,6 +43,7 @@ import { extractCameras } from './cameras.js';
 import { extractCollectionInstances } from './collections.js';
 import { extractConstraints } from './constraints.js';
 import { extractCurvesAndText } from './curves.js';
+import { extractSceneFluidSimulations } from './fluid.js';
 import {
   openBlendByteSourceAsync,
   openBlendByteSourceSync,
@@ -244,7 +245,10 @@ export async function parseBlendScene(
     const neededMeshAddrs = new Set<bigint>();
     const deformMeshAddrs = new Set<bigint>();
     for (const obj of objectsMap.values()) {
-      const isVisibleOrActive = includeHidden || activeObjAddrs.has(obj.address) || !source.isPaged;
+      const hasFluidMod = obj.modifiers.some(
+        (m) => m.type === 'FluidModifierData' || m.type === 'FluidsimModifierData',
+      );
+      const isVisibleOrActive = includeHidden || activeObjAddrs.has(obj.address) || hasFluidMod || !source.isPaged;
       if (!isVisibleOrActive) continue;
       if (obj.type === 'MESH' && obj.dataAddress !== 0n) {
         neededMeshAddrs.add(obj.dataAddress);
@@ -703,14 +707,29 @@ export async function parseBlendScene(
     const globalNodeIdByObjAddr = new Map<bigint, number>();
     let totalExportedObjects = 0;
     let totalGeoNodesInstances = 0;
+    let totalFluidDomains = 0;
 
     for (let sIdx = 0; sIdx < selectedScenes.length; sIdx++) {
       const sc = selectedScenes[sIdx];
+      const sceneGravYUp = sc.rigidBodyWorld?.gravityGltf;
+      const sceneGravBlender: [number, number, number] = sceneGravYUp
+        ? [sceneGravYUp[0], -sceneGravYUp[2], sceneGravYUp[1]]
+        : [0, 0, -9.81];
+      const { simulations: sceneFluidSims, domainObjectAddresses } = extractSceneFluidSimulations(
+        file,
+        sc.objectAddresses,
+        objectsMap,
+        rawMeshes,
+        sceneGravBlender,
+      );
+      totalFluidDomains += sceneFluidSims.length;
+
       const sceneObjSet = new Set<bigint>();
       for (const addr of sc.objectAddresses) {
         const ob = objectsMap.get(addr);
         if (!ob) continue;
-        if (!includeHidden && ob.hidden) continue;
+        // Always retain active Liquid Domain objects even if `hide_render` (restrictflag=4) was set in Blender!
+        if (!includeHidden && ob.hidden && !domainObjectAddresses.has(addr)) continue;
         sceneObjSet.add(addr);
       }
 
@@ -901,6 +920,7 @@ export async function parseBlendScene(
         nodes,
         geoNodesBatches: sceneGeoBatches,
         geoNodesPrograms: sceneGeoPrograms,
+        fluidSimulations: sceneFluidSims,
         curvePaths: curvePaths
           .filter((cp) => sceneObjSet.has(cp.objectAddress) && cp.pointCount >= 2)
           .map((cp) => ({
@@ -967,6 +987,7 @@ export async function parseBlendScene(
         nodes: [],
         geoNodesBatches: [],
         geoNodesPrograms: [],
+        fluidSimulations: [],
         curvePaths: [],
         pointCaches: [],
         rigidBodies: [],
@@ -1054,6 +1075,7 @@ export async function parseBlendScene(
         shapeKeyCount: totalShapeKeys,
         evaluatedModifierCount,
         geoNodesInstanceCount: totalGeoNodesInstances,
+        fluidDomainCount: totalFluidDomains,
         rigidBodyCount: rigidBodies.length,
         pointCacheCount: pointCaches.length,
         curveCount: curvePaths.length,

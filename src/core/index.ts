@@ -31,6 +31,14 @@ export {
 export { parseBlendHeader } from '../parser/header.js';
 export { buildMeshFromRaw } from '../parser/geometry.js';
 export {
+  FluidSolver,
+  evaluateFluidTrack,
+  type FluidExternalTransforms,
+  type FluidSolverOptions,
+  type FluidSurfaceOutput,
+} from '../parser/fluid-solver.js';
+export { SurfaceNetsMesher, type SurfaceNetsResult } from '../parser/surface-nets.js';
+export {
   GeoNodesVM,
   type ExternalObjectTransform,
   type GeoNodesEvalPart,

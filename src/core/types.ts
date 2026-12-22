@@ -1105,6 +1105,101 @@ export interface ParsedAnimationClip {
   tracks: ParsedAnimationTrack[];
 }
 
+export type FluidDomainType = 'LIQUID' | 'GAS';
+export type FluidSolverMethod = 'APIC' | 'FLIP';
+export type FluidFlowBehavior = 'INFLOW' | 'OUTFLOW' | 'GEOMETRY';
+export type FluidFlowType = 'LIQUID' | 'SMOKE' | 'FIRE' | 'BOTH';
+export type FluidEffectorType = 'COLLISION' | 'GUIDE';
+
+export interface FluidBorderCollisions {
+  front: boolean;
+  back: boolean;
+  right: boolean;
+  left: boolean;
+  top: boolean;
+  bottom: boolean;
+}
+
+export interface FluidKeyframe {
+  frame: number;
+  value: number;
+  interpolation: 'CONSTANT' | 'LINEAR' | 'BEZIER';
+}
+
+export interface ParsedFluidMeshSnapshot {
+  /** Local-space vertices in Three.js Y-up coordinates (`3 * vertCount`). */
+  positionsYUp: Float32Array;
+  /** Triangulated indices (`3 * triCount`). */
+  indices: Uint32Array;
+  localMinYUp: [number, number, number];
+  localMaxYUp: [number, number, number];
+}
+
+export interface ParsedFluidFlow {
+  objectName: string;
+  flowType: FluidFlowType;
+  behavior: FluidFlowBehavior;
+  useInflow: boolean;
+  useInitialVelocity: boolean;
+  /** Initial velocity in Y-up world/local space (`vel_coord` converted from Blender Z-up). */
+  velocityCoordYUp: [number, number, number];
+  velocityNormal: number;
+  velocityRandom: number;
+  velocityMultiplier: number;
+  surfaceDistance: number;
+  /** Initial world matrix of this Flow object in Y-up space (column-major 16 floats). */
+  matrixWorldYUp: number[];
+  mesh: ParsedFluidMeshSnapshot;
+  /** Optional animated `use_inflow` F-Curve keyframes (frame -> 0/1). */
+  useInflowTrack?: FluidKeyframe[];
+  /** Optional animated `velocity_coord` X/Y/Z (Blender Z-up) F-Curve tracks. */
+  velocityTrackBlenderX?: FluidKeyframe[];
+  velocityTrackBlenderY?: FluidKeyframe[];
+  velocityTrackBlenderZ?: FluidKeyframe[];
+}
+
+export interface ParsedFluidEffector {
+  objectName: string;
+  effectorType: FluidEffectorType;
+  enabled: boolean;
+  surfaceDistance: number;
+  velocityMultiplier: number;
+  matrixWorldYUp: number[];
+  mesh: ParsedFluidMeshSnapshot;
+}
+
+export interface ParsedFluidSimulation {
+  domainObjectName: string;
+  modifierName: string;
+  domainType: FluidDomainType;
+  simulationMethod: FluidSolverMethod;
+  flipRatio: number;
+  gravityYUp: [number, number, number];
+  borderCollisions: FluidBorderCollisions;
+  resolutionMax: number;
+  timeScale: number;
+  cflCondition: number;
+  timestepsMin: number;
+  timestepsMax: number;
+  viscosity: number;
+  surfaceTension: number;
+  useMesh: boolean;
+  useFlipParticles: boolean;
+  useSprayParticles: boolean;
+  useFoamParticles: boolean;
+  useBubbleParticles: boolean;
+  particleRadius: number;
+  meshParticleRadius: number;
+  cacheFrameStart: number;
+  cacheFrameEnd: number;
+  /** World matrix of the Domain object in Y-up space (column-major 16 floats). */
+  matrixWorldYUp: number[];
+  localMinYUp: [number, number, number];
+  localMaxYUp: [number, number, number];
+  flows: ParsedFluidFlow[];
+  effectors: ParsedFluidEffector[];
+}
+
 export interface ParsedSceneDescriptor {
   id: number;
   name: string;
@@ -1124,6 +1219,8 @@ export interface ParsedSceneDescriptor {
   geoNodesBatches: ParsedGeoNodesBatch[];
   /** Live executable Geometry Nodes programs (Repeat Zones, Simulation Zones, SceneTime animations). */
   geoNodesPrograms: ParsedGeoNodesProgram[];
+  /** Live Blender Mantaflow / Elbeem Liquid & Fluid simulations extracted from `FluidModifierData`. */
+  fluidSimulations: ParsedFluidSimulation[];
   curvePaths: ParsedCurvePath[];
   pointCaches: ParsedPointCache[];
   rigidBodies: SerializedRigidBody[];
@@ -1152,6 +1249,7 @@ export interface ParseStats {
   shapeKeyCount: number;
   evaluatedModifierCount: number;
   geoNodesInstanceCount: number;
+  fluidDomainCount: number;
   rigidBodyCount: number;
   pointCacheCount: number;
   curveCount: number;

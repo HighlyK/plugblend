@@ -112,11 +112,12 @@
           <!-- Subtle Toast -->
           <div id="toast" class="hidden"></div>
 
-          <!-- Minimal Animation & GeoNodes Simulation Transport Dock -->
+          <!-- Minimal Animation, GeoNodes & Liquid Simulation Transport Dock -->
           <div id="anim-bar" class="hidden">
             <button id="btn-anim-play" class="btn btn-sm">Play</button>
+            <button id="btn-fluid-solver" class="btn btn-sm btn-primary hidden" title="Switch Mantaflow Liquid Solver between APIC and FLIP">Solver: APIC</button>
             <button id="btn-sim-impulse" class="btn btn-sm btn-primary hidden" title="Poke / Jiggle Simulation Zone controller">Jiggle</button>
-            <button id="btn-sim-reset" class="btn btn-sm hidden" title="Reset Simulation Zone">Reset</button>
+            <button id="btn-sim-reset" class="btn btn-sm hidden" title="Reset Simulation">Reset</button>
             <select id="anim-select" class="select-compact" aria-label="Animation clip"></select>
             <input id="anim-scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Scrub timeline" />
             <span id="anim-time" class="mono">0.00s</span>

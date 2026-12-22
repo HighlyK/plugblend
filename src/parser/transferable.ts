@@ -127,6 +127,20 @@ export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
         compactSnap(ref.mesh);
       }
     }
+    for (const sim of sc.fluidSimulations ?? []) {
+      for (const fl of sim.flows) {
+        fl.mesh.positionsYUp = detachCompact(fl.mesh.positionsYUp);
+        fl.mesh.indices = detachCompact(fl.mesh.indices);
+        add(fl.mesh.positionsYUp);
+        add(fl.mesh.indices);
+      }
+      for (const ef of sim.effectors) {
+        ef.mesh.positionsYUp = detachCompact(ef.mesh.positionsYUp);
+        ef.mesh.indices = detachCompact(ef.mesh.indices);
+        add(ef.mesh.positionsYUp);
+        add(ef.mesh.indices);
+      }
+    }
     for (const cp of sc.curvePaths) {
       cp.pointsYUp = detachCompact(cp.pointsYUp);
       add(cp.pointsYUp);

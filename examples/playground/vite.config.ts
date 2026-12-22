@@ -9,6 +9,16 @@ const repoRoot = path.resolve(__dirname, '../..');
 
 const LOCAL_DEMO_BLENDS = [
   {
+    key: 'fluid',
+    file: 'fluid-simulation_flip_vs_apic_solver.blend',
+    label: 'Liquid FLIP vs APIC (Blender 2.92 · Fluid Solver)',
+  },
+  {
+    key: 'lava',
+    file: 'lava_fluid-viscosity-demo.blend',
+    label: 'Molten Lava Viscosity (Blender 2.92 · Fluid & 15 Effectors)',
+  },
+  {
     key: 'flower',
     file: 'repeat_zone_flower_by_MiRA.blend',
     label: 'Blooming Rose (Blender 4.0 · GeoNodes Repeat Zone)',
