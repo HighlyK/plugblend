@@ -331,11 +331,16 @@ function evaluateShaderTree(
     const outputs = Array.from(nodes.values()).filter(
       (n) => n.idname === 'ShaderNodeOutputMaterial',
     );
-    const activeOutput =
-      outputs.find((o) => {
-        const surf = findInput(o, ['Surface']);
-        return surf !== null && linkByToSocket.has(surf.address);
-      }) ?? outputs[0];
+    outputs.sort((a, b) => {
+      const aSurf = findInput(a, ['Surface']);
+      const bSurf = findInput(b, ['Surface']);
+      const aConn = aSurf !== null && linkByToSocket.has(aSurf.address) ? 10 : 0;
+      const bConn = bSurf !== null && linkByToSocket.has(bSurf.address) ? 10 : 0;
+      const aTgt = a.custom1 === 0 ? 3 : a.custom1 === 1 ? 2 : 1; // ALL > EEVEE > CYCLES
+      const bTgt = b.custom1 === 0 ? 3 : b.custom1 === 1 ? 2 : 1;
+      return (bConn + bTgt) - (aConn + aTgt);
+    });
+    const activeOutput = outputs[0];
 
     if (!activeOutput) return;
     const surfaceSock = findInput(activeOutput, ['Surface']);
@@ -1065,17 +1070,44 @@ function evaluateShaderTree(
       return;
     }
 
-    if (node.idname === 'ShaderNodeBsdfGlass') {
+    if (node.idname === 'ShaderNodeBsdfGlass' || node.idname === 'ShaderNodeBsdfRefraction') {
       const col = evalColorSocket(findInput(node, ['Color']));
       const rough = evalScalarSocket(findInput(node, ['Roughness']));
       const ior = evalScalarSocket(findInput(node, ['IOR']));
       if (col.color) {
-        mat.baseColorFactor = [clamp01(col.color[0]), clamp01(col.color[1]), clamp01(col.color[2]), 1];
+        mat.baseColorFactor = [
+          clamp01(col.color[0]),
+          clamp01(col.color[1]),
+          clamp01(col.color[2]),
+          node.idname === 'ShaderNodeBsdfRefraction' ? 0.14 : 1.0,
+        ];
+      } else if (node.idname === 'ShaderNodeBsdfRefraction') {
+        mat.baseColorFactor = [0.95, 0.98, 1.0, 0.14];
       }
       mat.metallicFactor = 0;
       mat.roughnessFactor = clamp01(rough.value ?? 0.05);
-      mat.transmissionFactor = 1.0;
+      mat.transmissionFactor = 0.95;
       mat.ior = ior.value ?? 1.45;
+      if (node.idname === 'ShaderNodeBsdfRefraction') {
+        mat.alphaMode = 'BLEND';
+      }
+      return;
+    }
+
+    if (
+      node.idname === 'ShaderNodeBsdfTranslucent' ||
+      node.idname === 'ShaderNodeSubsurfaceScattering'
+    ) {
+      const col = evalColorSocket(findInput(node, ['Color']));
+      mat.missingExternalTextures.push(...col.missingPaths);
+      if (col.texture) {
+        mat.baseColorTexture = col.texture;
+        mat.baseColorFactor = [1, 1, 1, 1];
+      } else if (col.color) {
+        mat.baseColorFactor = [clamp01(col.color[0]), clamp01(col.color[1]), clamp01(col.color[2]), 1];
+      }
+      mat.metallicFactor = 0;
+      mat.roughnessFactor = node.idname === 'ShaderNodeBsdfTranslucent' ? 0.72 : 0.65;
       return;
     }
 

@@ -13,6 +13,7 @@
  * - **Math & Vector Ops** (`ShaderNodeMath` 0..40, `ShaderNodeVectorMath` 0..27, `MapRange` Float + FloatVector, `VectorRotate`, `AlignEulerToVector`, `TexNoise`, `Compare`, `BooleanMath`, `Clamp`, `Mix`, `ColorRamp`)
  */
 import type {
+  ColorRampStop,
   GNBaseMeshSnapshot,
   GNLinkIR,
   GNNodeIR,
@@ -27,6 +28,7 @@ import {
   mat4Invert,
   mat4Multiply,
 } from '../utils/math.js';
+import { SurfaceNetsMesher } from './surface-nets.js';
 
 export type Vec3 = [number, number, number];
 
@@ -61,15 +63,30 @@ export interface GNPointCloudComp {
   pointVec3Attrs: Record<string, Float32Array>;
 }
 
+export interface GNVolumeComp {
+  field: Float32Array;
+  nx: number;
+  ny: number;
+  nz: number;
+  originX: number;
+  originY: number;
+  originZ: number;
+  voxelSize: number;
+}
+
 export interface GNInstanceEntry {
   geometry: GNGeometry;
   matrixBlender: number[];
+  /** Optional scene prototype object reference so large scatter counts emit GPU InstancedMesh batches! */
+  prototypeObjectAddressHex?: string;
+  prototypeObjectName?: string;
 }
 
 export interface GNGeometry {
   mesh: GNMeshComp | null;
   curves: GNSpline[];
   points: GNPointCloudComp | null;
+  volume?: GNVolumeComp | null;
   instances: GNInstanceEntry[];
 }
 
@@ -83,12 +100,22 @@ export interface GeoNodesEvalPart {
   localMatrixBlender: number[];
 }
 
+export interface GeoNodesVMInstanceBatch {
+  objectAddressHex: string;
+  objectName: string;
+  /** Flat array of column-major 4x4 matrices in Blender Z-up object-local space (`count * 16`). */
+  matricesBlender: Float32Array;
+  count: number;
+}
+
 export interface GeoNodesVMEvalOutput {
   geometry: GNGeometry;
-  /** Output mesh with all instances realized into a single `RawMeshData`. */
+  /** Output mesh with all non-prototype geometry realized into a single `RawMeshData`. */
   realizedMesh: RawMeshData;
   /** Separate parts keeping small unrealized instance sets (like Plate on Jiggly Pudding) in their own local space! */
   parts: GeoNodesEvalPart[];
+  /** Deduplicated GPU-ready prototype instance batches (e.g. leaves & moss from CollectionInfo + InstanceOnPoints). */
+  instanceBatches: GeoNodesVMInstanceBatch[];
   /** Number of supported ops executed vs unsupported ops encountered. */
   supportedOps: number;
   unsupportedOps: number;
@@ -182,9 +209,12 @@ function cloneGeometry(g: GNGeometry): GNGeometry {
     mesh: g.mesh ? cloneMeshComp(g.mesh) : null,
     curves: g.curves.map(cloneSpline),
     points: g.points ? clonePointCloud(g.points) : null,
+    volume: g.volume ?? null,
     instances: g.instances.map((inst) => ({
-      geometry: cloneGeometry(inst.geometry),
+      geometry: inst.prototypeObjectAddressHex ? inst.geometry : cloneGeometry(inst.geometry),
       matrixBlender: [...inst.matrixBlender],
+      ...(inst.prototypeObjectAddressHex ? { prototypeObjectAddressHex: inst.prototypeObjectAddressHex } : {}),
+      ...(inst.prototypeObjectName ? { prototypeObjectName: inst.prototypeObjectName } : {}),
     })),
   };
 }
@@ -200,6 +230,12 @@ function snapshotToMeshComp(snap: GNBaseMeshSnapshot): GNMeshComp {
     }
     cornerVec3Attrs['UVMap'] = uv3;
   }
+  const pointFloatAttrs: Record<string, Float32Array> = {};
+  if (snap.pointFloatAttrs) {
+    for (const [k, arr] of Object.entries(snap.pointFloatAttrs)) {
+      pointFloatAttrs[k] = new Float32Array(arr);
+    }
+  }
   return {
     positions: new Float32Array(snap.positionsBlender),
     loopVerts: new Int32Array(snap.loopVerts),
@@ -208,7 +244,7 @@ function snapshotToMeshComp(snap: GNBaseMeshSnapshot): GNMeshComp {
     polyMatIndex: new Int16Array(snap.polyMatIndex),
     polySmooth: new Uint8Array(snap.polySmooth),
     materialNames: [...snap.materialNames],
-    pointFloatAttrs: {},
+    pointFloatAttrs,
     pointVec3Attrs: {},
     cornerFloatAttrs: {},
     cornerVec3Attrs,
@@ -503,8 +539,10 @@ function joinGeometries(geos: GNGeometry[]): GNGeometry {
     if (g.points) pointClouds.push(g.points);
     for (const inst of g.instances) {
       instances.push({
-        geometry: cloneGeometry(inst.geometry),
+        geometry: inst.prototypeObjectAddressHex ? inst.geometry : cloneGeometry(inst.geometry),
         matrixBlender: [...inst.matrixBlender],
+        ...(inst.prototypeObjectAddressHex ? { prototypeObjectAddressHex: inst.prototypeObjectAddressHex } : {}),
+        ...(inst.prototypeObjectName ? { prototypeObjectName: inst.prototypeObjectName } : {}),
       });
     }
   }
@@ -1819,6 +1857,241 @@ function alignEulerToVector(
   return quatToEulerXYZ(quatMultiply(dq, q0));
 }
 
+function hashUint32(id: number, seed: number, salt: number): number {
+  let u = ((id | 0) ^ Math.imul((seed | 0) + 0x9e3779b9, 0x85ebca6b) ^ (salt | 0)) >>> 0;
+  u = Math.imul(u ^ (u >>> 16), 0x85ebca6b) >>> 0;
+  u = Math.imul(u ^ (u >>> 13), 0xc2b2ae35) >>> 0;
+  return (u ^ (u >>> 16)) >>> 0;
+}
+
+function hashFloat01(id: number, seed: number, salt: number): number {
+  return hashUint32(id, seed, salt) / 4294967296;
+}
+
+function evalColorRampGN(
+  ramp: { interpolation: number; stops: ColorRampStop[] } | undefined,
+  facIn: number,
+): [number, number, number, number] {
+  const f = Math.max(0, Math.min(1, Number.isFinite(facIn) ? facIn : 0.5));
+  if (!ramp || ramp.stops.length === 0) return [f, f, f, 1];
+  const stops = ramp.stops;
+  if (f <= stops[0].position || stops.length === 1) {
+    const c = stops[0].color;
+    return [c[0], c[1], c[2], c[3]];
+  }
+  const last = stops[stops.length - 1];
+  if (f >= last.position) {
+    return [last.color[0], last.color[1], last.color[2], last.color[3]];
+  }
+  let idx = 0;
+  while (idx < stops.length - 2 && stops[idx + 1].position < f) idx++;
+  const s0 = stops[idx];
+  const s1 = stops[idx + 1];
+  if (ramp.interpolation === 4) {
+    // COLBAND_INTERP_CONSTANT
+    return [s0.color[0], s0.color[1], s0.color[2], s0.color[3]];
+  }
+  const span = Math.max(1e-7, s1.position - s0.position);
+  let t = (f - s0.position) / span;
+  if (ramp.interpolation === 1 || ramp.interpolation === 3) {
+    t = t * t * (3 - 2 * t);
+  }
+  return [
+    s0.color[0] + (s1.color[0] - s0.color[0]) * t,
+    s0.color[1] + (s1.color[1] - s0.color[1]) * t,
+    s0.color[2] + (s1.color[2] - s0.color[2]) * t,
+    s0.color[3] + (s1.color[3] - s0.color[3]) * t,
+  ];
+}
+
+/** Exact Blender `FunctionNodeRotateEuler` (`type`: 0=EULER, 1=AXIS_ANGLE; `space`: 0=OBJECT, 1=LOCAL). */
+function rotateEulerGN(
+  rot: Vec3,
+  rotBy: Vec3,
+  axis: Vec3,
+  angle: number,
+  type: number,
+  space: number,
+): Vec3 {
+  const qRot = eulerToQuat(rot[0], rot[1], rot[2], 1);
+  let qBy: [number, number, number, number];
+  if (type === 1) {
+    const al = Math.hypot(axis[0], axis[1], axis[2]);
+    if (al < 1e-8 || Math.abs(angle) < 1e-9) return [rot[0], rot[1], rot[2]];
+    const half = angle * 0.5;
+    const s = Math.sin(half) / al;
+    qBy = [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(half)];
+  } else {
+    qBy = eulerToQuat(rotBy[0], rotBy[1], rotBy[2], 1);
+  }
+  const qOut = space === 1 ? quatMultiply(qRot, qBy) : quatMultiply(qBy, qRot);
+  return quatToEulerXYZ(qOut);
+}
+
+/**
+ * Splat a `GNPointCloudComp` into a bounded 3D scalar density grid (`GeometryNodePointsToVolume`).
+ * Uses smooth cubic metaball falloff and keeps a 1-voxel outer air shell so `SurfaceNetsMesher`
+ * produces a 100% watertight organic cushion mesh (e.g. procedural moss base!).
+ */
+function buildPointsToVolumeComp(
+  points: GNPointCloudComp,
+  radii: Float32Array,
+  density: number,
+  voxelSizeIn: number,
+  voxelAmountIn: number,
+  resMode: number, // 0=AMOUNT, 1=SIZE
+): GNVolumeComp | null {
+  const nPts = Math.floor(points.positions.length / 3);
+  if (nPts === 0 || density <= 1e-5) return null;
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  let maxR = 0.01;
+  for (let i = 0; i < nPts; i++) {
+    const x = points.positions[i * 3];
+    const y = points.positions[i * 3 + 1];
+    const z = points.positions[i * 3 + 2];
+    const r = Math.max(1e-4, radii[i] ?? 0.04);
+    if (r > maxR) maxR = r;
+    if (x - r < minX) minX = x - r;
+    if (y - r < minY) minY = y - r;
+    if (z - r < minZ) minZ = z - r;
+    if (x + r > maxX) maxX = x + r;
+    if (y + r > maxY) maxY = y + r;
+    if (z + r > maxZ) maxZ = z + r;
+  }
+  if (!Number.isFinite(minX)) return null;
+
+  const spanX = Math.max(1e-3, maxX - minX);
+  const spanY = Math.max(1e-3, maxY - minY);
+  const spanZ = Math.max(1e-3, maxZ - minZ);
+  const maxSpan = Math.max(spanX, spanY, spanZ);
+
+  let voxelSize =
+    resMode === 1
+      ? Math.max(1e-3, voxelSizeIn)
+      : maxSpan / Math.max(6, Math.min(96, voxelAmountIn));
+
+  // Pad by 2 voxels on every side so outer border shell stays 0 (watertight Surface Nets!)
+  let pad = Math.max(maxR * 0.35, voxelSize * 2.2);
+  let nx = Math.ceil((spanX + pad * 2) / voxelSize) + 1;
+  let ny = Math.ceil((spanY + pad * 2) / voxelSize) + 1;
+  let nz = Math.ceil((spanZ + pad * 2) / voxelSize) + 1;
+
+  const MAX_CELLS = 320_000;
+  if (nx * ny * nz > MAX_CELLS) {
+    const scale = Math.cbrt((nx * ny * nz) / MAX_CELLS);
+    voxelSize *= scale;
+    pad = Math.max(maxR * 0.35, voxelSize * 2.2);
+    nx = Math.max(4, Math.ceil((spanX + pad * 2) / voxelSize) + 1);
+    ny = Math.max(4, Math.ceil((spanY + pad * 2) / voxelSize) + 1);
+    nz = Math.max(4, Math.ceil((spanZ + pad * 2) / voxelSize) + 1);
+  }
+  nx = Math.max(4, nx);
+  ny = Math.max(4, ny);
+  nz = Math.max(4, nz);
+
+  const originX = minX - pad;
+  const originY = minY - pad;
+  const originZ = minZ - pad;
+  const invV = 1 / voxelSize;
+  const field = new Float32Array(nx * ny * nz);
+  const minEffectiveR = voxelSize * 1.15;
+
+  for (let i = 0; i < nPts; i++) {
+    const px = points.positions[i * 3];
+    const py = points.positions[i * 3 + 1];
+    const pz = points.positions[i * 3 + 2];
+    const r = Math.max(minEffectiveR, radii[i] ?? 0.04);
+    const invR2 = 1 / (r * r);
+    const gx = (px - originX) * invV;
+    const gy = (py - originY) * invV;
+    const gz = (pz - originZ) * invV;
+    const radVox = Math.ceil(r * invV);
+    const x0 = Math.max(1, Math.floor(gx) - radVox);
+    const x1 = Math.min(nx - 2, Math.ceil(gx) + radVox);
+    const y0 = Math.max(1, Math.floor(gy) - radVox);
+    const y1 = Math.min(ny - 2, Math.ceil(gy) + radVox);
+    const z0 = Math.max(1, Math.floor(gz) - radVox);
+    const z1 = Math.min(nz - 2, Math.ceil(gz) + radVox);
+
+    for (let z = z0; z <= z1; z++) {
+      const dz = originZ + z * voxelSize - pz;
+      const dz2 = dz * dz;
+      const zOff = z * ny;
+      for (let y = y0; y <= y1; y++) {
+        const dy = originY + y * voxelSize - py;
+        const dyz2 = dz2 + dy * dy;
+        if (dyz2 >= r * r) continue;
+        const rowOff = (zOff + y) * nx;
+        for (let x = x0; x <= x1; x++) {
+          const dx = originX + x * voxelSize - px;
+          const d2 = dyz2 + dx * dx;
+          if (d2 >= r * r) continue;
+          const t = 1 - d2 * invR2;
+          const val = t * t * density;
+          const idx = rowOff + x;
+          // Smooth max blend avoids runaway overlap blowups while fusing adjacent blobs organically
+          const cur = field[idx];
+          field[idx] = cur + val - cur * val * 0.35;
+        }
+      }
+    }
+  }
+
+  return { field, nx, ny, nz, originX, originY, originZ, voxelSize };
+}
+
+function extractVolumeToMeshComp(vol: GNVolumeComp, threshold: number): GNMeshComp | null {
+  const mesher = new SurfaceNetsMesher(vol.nx * vol.ny * vol.nz);
+  const iso = Math.max(0.05, Math.min(0.95, threshold));
+  const res = mesher.extract(
+    vol.field,
+    vol.nx,
+    vol.ny,
+    vol.nz,
+    vol.originX,
+    vol.originY,
+    vol.originZ,
+    vol.voxelSize,
+    vol.voxelSize,
+    vol.voxelSize,
+    iso,
+    2,
+  );
+  if (res.triangleCount === 0 || res.vertexCount === 0) return null;
+
+  const totPoly = res.triangleCount;
+  const totLoop = totPoly * 3;
+  const loopVerts = new Int32Array(totLoop);
+  const polyLoopStarts = new Int32Array(totPoly);
+  const polyLoopCounts = new Int32Array(totPoly);
+  const polyMatIndex = new Int16Array(totPoly);
+  const polySmooth = new Uint8Array(totPoly);
+  polySmooth.fill(1);
+  for (let t = 0; t < totPoly; t++) {
+    polyLoopStarts[t] = t * 3;
+    polyLoopCounts[t] = 3;
+    loopVerts[t * 3] = res.indices[t * 3];
+    loopVerts[t * 3 + 1] = res.indices[t * 3 + 1];
+    loopVerts[t * 3 + 2] = res.indices[t * 3 + 2];
+  }
+
+  return {
+    positions: new Float32Array(res.positions),
+    loopVerts,
+    polyLoopStarts,
+    polyLoopCounts,
+    polyMatIndex,
+    polySmooth,
+    materialNames: [],
+    pointFloatAttrs: {},
+    pointVec3Attrs: {},
+    cornerFloatAttrs: {},
+    cornerVec3Attrs: {},
+  };
+}
+
 function hash3(ix: number, iy: number, iz: number): number {
   const n = Math.sin(ix * 127.1 + iy * 311.7 + iz * 74.7) * 43758.5453123;
   return n - Math.floor(n);
@@ -2326,7 +2599,7 @@ export class GeoNodesVM {
           if (outSock && scope.groupInputs.has(outSock.name)) {
             return unwrapAttrRef(scope.groupInputs.get(outSock.name), ctx, elemIdx);
           }
-          return outSock?.defaultValue ?? 0;
+          return outSock?.collectionName ?? outSock?.objectName ?? outSock?.materialName ?? outSock?.defaultValue ?? 0;
         }
 
         case 'ShaderNodeValue':
@@ -2517,6 +2790,76 @@ export class GeoNodesVM {
           }
           const res: Vec3 = [rotated[0] + center[0], rotated[1] + center[1], rotated[2] + center[2]];
           return ctx ? res : storeAndReturn(res);
+        }
+
+        case 'GeometryNodeIsViewport': {
+          supportedOps++;
+          // Evaluate in Render mode (`false`) so full tree leaves & moss render faithfully (matches F12!)
+          return storeAndReturn(false);
+        }
+
+        case 'FunctionNodeRandomValue': {
+          supportedOps++;
+          const idVal = Math.round(evalNum(scope, node, ['ID'], ctx, elemIdx, ctx ? ctx.getIndex(elemIdx) : elemIdx));
+          const seedVal = Math.round(evalNum(scope, node, ['Seed'], ctx, elemIdx, 0));
+          const outType = outSock?.type ?? 'float';
+          if (outType === 'vector') {
+            const mn = evalVec(scope, node, ['Min'], ctx, elemIdx, [0, 0, 0]);
+            const mx = evalVec(scope, node, ['Max'], ctx, elemIdx, [1, 1, 1]);
+            const r0 = hashFloat01(idVal, seedVal, 0x1a2b3c4d);
+            const r1 = hashFloat01(idVal, seedVal, 0x5e6f7a8b);
+            const r2 = hashFloat01(idVal, seedVal, 0x9c0d1e2f);
+            const res: Vec3 = [
+              mn[0] + (mx[0] - mn[0]) * r0,
+              mn[1] + (mx[1] - mn[1]) * r1,
+              mn[2] + (mx[2] - mn[2]) * r2,
+            ];
+            return ctx ? res : storeAndReturn(res);
+          }
+          if (outType === 'int') {
+            const mn = Math.round(evalNum(scope, node, ['Min_002', 'Min'], ctx, elemIdx, 0));
+            const mx = Math.round(evalNum(scope, node, ['Max_002', 'Max'], ctx, elemIdx, 100));
+            const lo = Math.min(mn, mx);
+            const span = Math.max(1, Math.abs(mx - mn) + 1);
+            const res = lo + (hashUint32(idVal, seedVal, 0x3b4c5d6e) % span);
+            return ctx ? res : storeAndReturn(res);
+          }
+          if (outType === 'bool') {
+            const prob = evalNum(scope, node, ['Probability'], ctx, elemIdx, 0.5);
+            const res = hashFloat01(idVal, seedVal, 0x7f8e9d0c) < prob;
+            return ctx ? res : storeAndReturn(res);
+          }
+          const mn = evalNum(scope, node, ['Min_001', 'Min'], ctx, elemIdx, 0);
+          const mx = evalNum(scope, node, ['Max_001', 'Max'], ctx, elemIdx, 1);
+          const res = mn + (mx - mn) * hashFloat01(idVal, seedVal, 0x2468ace0);
+          return ctx ? res : storeAndReturn(res);
+        }
+
+        case 'FunctionNodeRotateEuler': {
+          supportedOps++;
+          const rot = evalVec(scope, node, ['Rotation'], ctx, elemIdx, [0, 0, 0]);
+          const rotBy = evalVec(scope, node, ['Rotate By'], ctx, elemIdx, [0, 0, 0]);
+          const axis = evalVec(scope, node, ['Axis'], ctx, elemIdx, [0, 0, 1]);
+          const angle = evalNum(scope, node, ['Angle'], ctx, elemIdx, 0);
+          const res = rotateEulerGN(rot, rotBy, axis, angle, node.custom1, node.custom2);
+          return ctx ? res : storeAndReturn(res);
+        }
+
+        case 'ShaderNodeValToRGB': {
+          supportedOps++;
+          const fac = evalNum(scope, node, ['Fac', 'Factor'], ctx, elemIdx, 0.5, 0);
+          const rgba = evalColorRampGN(node.storage?.colorRamp, fac);
+          const res = outName === 'Alpha' ? rgba[3] : [rgba[0], rgba[1], rgba[2]];
+          return ctx ? res : storeAndReturn(res);
+        }
+
+        case 'GeometryNodeDistributePointsOnFaces': {
+          // Expose `Normal` and `Rotation` anonymous point-cloud attributes!
+          const attrName =
+            outName === 'Normal' || outSockIdent === 'Normal'
+              ? `__dpf_normal_${node.id}`
+              : `__dpf_rot_${node.id}`;
+          return unwrapAttrRef({ __attrRef: attrName, kind: 'vec3' }, ctx, elemIdx);
         }
 
         case 'FunctionNodeAlignEulerToVector': {
@@ -3020,6 +3363,7 @@ export class GeoNodesVM {
           return finish(evalGeometrySocket(scope, node, node.inputs[0] ?? null));
 
         case 'NodeGroupInput': {
+          supportedOps++;
           const val = scope.groupInputs.get(outSockIdent) ?? scope.groupInputs.get('Geometry');
           if (val && typeof val === 'object' && 'curves' in val) {
             return finish(cloneGeometry(val as GNGeometry));
@@ -3028,6 +3372,10 @@ export class GeoNodesVM {
         }
 
         case 'GeometryNodeGroup': {
+          if (node.muted) {
+            const firstGeo = node.inputs.find((s) => s.type === 'geometry') ?? node.inputs[0] ?? null;
+            return finish(evalGeometrySocket(scope, node, firstGeo));
+          }
           const outMap = evalGroupNode(scope, node);
           const outSock = node.outputs.find((s) => s.identifier === outSockIdent || s.name === outSockIdent);
           const val = outMap.get(outSockIdent) ?? (outSock ? outMap.get(outSock.name) : undefined);
@@ -3299,6 +3647,8 @@ export class GeoNodesVM {
           const ptsGeo = evalGeometrySocket(scope, node, findInputSocket(node, ['Points'], 0));
           const instGeo = evalGeometrySocket(scope, node, findInputSocket(node, ['Instance']));
           const selSock = findInputSocket(node, ['Selection']);
+          const pickSock = findInputSocket(node, ['Pick Instance']);
+          const idxSock = findInputSocket(node, ['Instance Index']);
           const rotSock = findInputSocket(node, ['Rotation']);
           const scaleSock = findInputSocket(node, ['Scale']);
 
@@ -3312,18 +3662,486 @@ export class GeoNodesVM {
           }
           if (!fCtx || fCtx.count === 0) return finish(createEmptyGeometry());
 
+          const pickInstance = pickSock ? coerceBool(evalSocket(scope, node, pickSock, null, 0, false)) : false;
+          const hasIdxLink = Boolean(idxSock && getSocketLink(scope, node, idxSock));
+          const pickPool = pickInstance && instGeo.instances.length > 0 ? instGeo.instances : null;
+          const isProtoPool = Boolean(
+            pickPool
+              ? pickPool.every((e) => Boolean(e.prototypeObjectAddressHex))
+              : instGeo.instances.length === 1 && Boolean(instGeo.instances[0].prototypeObjectAddressHex),
+          );
+
           const instances: GNInstanceEntry[] = [];
-          const limit = Math.min(fCtx.count, 4096);
-          for (let i = 0; i < limit; i++) {
+          const limit = Math.min(fCtx.count, isProtoPool ? 24_000 : 4096);
+          const stride = fCtx.count > limit ? fCtx.count / limit : 1;
+          const stepCount = Math.min(fCtx.count, limit);
+
+          for (let k = 0; k < stepCount; k++) {
+            const i = Math.min(fCtx.count - 1, Math.floor(k * stride));
             if (selSock && !coerceBool(evalSocket(scope, node, selSock, fCtx, i, true))) continue;
             const pos = fCtx.getPosition(i);
             const rot = coerceVec3(evalSocket(scope, node, rotSock, fCtx, i, [0, 0, 0]));
             const scl = coerceVec3(evalSocket(scope, node, scaleSock, fCtx, i, [1, 1, 1]));
             const mat = composeTRS(pos, eulerToQuat(rot[0], rot[1], rot[2], 1), scl);
-            instances.push({ geometry: cloneGeometry(instGeo), matrixBlender: mat });
+
+            if (pickPool) {
+              const rawIdx = hasIdxLink
+                ? Math.round(coerceNumber(evalSocket(scope, node, idxSock, fCtx, i, i), i))
+                : hashUint32(i, 0x51a7b3, 0x9931);
+              const picked = pickPool[((rawIdx % pickPool.length) + pickPool.length) % pickPool.length];
+              const finalMat = mat4Multiply(mat, picked.matrixBlender);
+              instances.push({
+                geometry: picked.prototypeObjectAddressHex ? picked.geometry : cloneGeometry(picked.geometry),
+                matrixBlender: finalMat,
+                ...(picked.prototypeObjectAddressHex
+                  ? {
+                      prototypeObjectAddressHex: picked.prototypeObjectAddressHex,
+                      prototypeObjectName: picked.prototypeObjectName,
+                    }
+                  : {}),
+              });
+            } else if (instGeo.instances.length === 1 && instGeo.instances[0].prototypeObjectAddressHex && !instGeo.mesh) {
+              const picked = instGeo.instances[0];
+              instances.push({
+                geometry: picked.geometry,
+                matrixBlender: mat4Multiply(mat, picked.matrixBlender),
+                prototypeObjectAddressHex: picked.prototypeObjectAddressHex,
+                prototypeObjectName: picked.prototypeObjectName,
+              });
+            } else {
+              instances.push({ geometry: cloneGeometry(instGeo), matrixBlender: mat });
+            }
           }
 
           return finish({ mesh: null, curves: [], points: null, instances });
+        }
+
+        case 'GeometryNodeCollectionInfo': {
+          supportedOps++;
+          const colSock = findInputSocket(node, ['Collection'], 0);
+          const colName =
+            (evalSocket(scope, node, colSock, null, 0, colSock?.collectionName ?? node.collectionName ?? null) as
+              | string
+              | null) ??
+            colSock?.collectionName ??
+            node.collectionName;
+          const colSnap = colName ? self.program.referencedCollections?.[colName] : undefined;
+          const colMeshes = self.program.collectionMeshes;
+          if (!colSnap || !colMeshes || colSnap.children.length === 0) {
+            return finish(createEmptyGeometry());
+          }
+          const separateChildren = evalBool(scope, node, ['Separate Children'], null, 0, false);
+          const resetChildren = evalBool(scope, node, ['Reset Children'], null, 0, false);
+          const transformSpace = node.storage?.transformSpace ?? 0; // 0=ORIGINAL, 1=RELATIVE
+          const invSelf = transformSpace === 1 ? mat4Invert(self.program.objectMatrixBlender) : null;
+          const ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+          const childInstances: GNInstanceEntry[] = [];
+          for (const group of colSnap.children) {
+            if (group.length === 1) {
+              const mem = group[0];
+              const snap = colMeshes[mem.meshKey];
+              if (!snap) continue;
+              const comp = snapshotToMeshComp(snap);
+              let mat = resetChildren ? ident : [...mem.matrixBlender];
+              if (!resetChildren && invSelf) mat = mat4Multiply(invSelf, mat);
+              childInstances.push({
+                geometry: { mesh: comp, curves: [], points: null, instances: [] },
+                matrixBlender: mat,
+                ...(mem.objectAddressHex ? { prototypeObjectAddressHex: mem.objectAddressHex, prototypeObjectName: mem.objectName } : {}),
+              });
+            } else if (group.length > 1) {
+              const subInsts: GNInstanceEntry[] = [];
+              for (const mem of group) {
+                const snap = colMeshes[mem.meshKey];
+                if (!snap) continue;
+                const comp = snapshotToMeshComp(snap);
+                let mat = [...mem.matrixBlender];
+                if (invSelf) mat = mat4Multiply(invSelf, mat);
+                subInsts.push({
+                  geometry: { mesh: comp, curves: [], points: null, instances: [] },
+                  matrixBlender: mat,
+                });
+              }
+              if (subInsts.length > 0) {
+                childInstances.push({
+                  geometry: { mesh: null, curves: [], points: null, instances: subInsts },
+                  matrixBlender: ident,
+                });
+              }
+            }
+          }
+
+          if (separateChildren) {
+            return finish({ mesh: null, curves: [], points: null, instances: childInstances });
+          }
+          // Combined as a single collection instance (RealizeInstances flattens it into one mesh!)
+          return finish({
+            mesh: null,
+            curves: [],
+            points: null,
+            instances: [
+              {
+                geometry: { mesh: null, curves: [], points: null, instances: childInstances },
+                matrixBlender: ident,
+              },
+            ],
+          });
+        }
+
+        case 'GeometryNodeDistributePointsOnFaces': {
+          supportedOps++;
+          const meshGeo = evalGeometrySocket(scope, node, findInputSocket(node, ['Mesh', 'Geometry'], 0));
+          const mesh = meshGeo.mesh ?? realizeGeometry(meshGeo).mesh;
+          if (!mesh || mesh.polyLoopCounts.length === 0) return finish(createEmptyGeometry());
+
+          const isPoisson = node.custom1 === 1;
+          const selSock = findInputSocket(node, ['Selection']);
+          const hasSelLink = Boolean(selSock && getSocketLink(scope, node, selSock));
+          const distMin = isPoisson ? Math.max(0, evalNum(scope, node, ['Distance Min'], null, 0, 0)) : 0;
+          const densityMax = isPoisson ? Math.max(0, evalNum(scope, node, ['Density Max'], null, 0, 10)) : 0;
+          const densitySock = isPoisson ? findInputSocket(node, ['Density Factor']) : findInputSocket(node, ['Density']);
+          const seed = Math.round(evalNum(scope, node, ['Seed'], null, 0, 0));
+
+          const fCtx = makeMeshFieldCtx(mesh, 'POINT');
+          const totVert = Math.floor(mesh.positions.length / 3);
+          const vertDensity = new Float32Array(totVert);
+          const vertSel = new Uint8Array(totVert);
+          const hasDensLink = Boolean(densitySock && getSocketLink(scope, node, densitySock));
+          const constDens = hasDensLink
+            ? 1
+            : Math.max(0, coerceNumber(evalSocket(scope, node, densitySock, null, 0, isPoisson ? 1 : 10), isPoisson ? 1 : 10));
+
+          for (let v = 0; v < totVert; v++) {
+            vertSel[v] = !hasSelLink || coerceBool(evalSocket(scope, node, selSock, fCtx, v, true)) ? 1 : 0;
+            if (!vertSel[v]) {
+              vertDensity[v] = 0;
+              continue;
+            }
+            const dVal = hasDensLink
+              ? Math.max(0, coerceNumber(evalSocket(scope, node, densitySock, fCtx, v, 0), 0))
+              : constDens;
+            vertDensity[v] = isPoisson ? densityMax * Math.min(1, dVal) : dVal;
+          }
+
+          // Pass 1: Collect active triangles & total expected count for uniform web budget scaling
+          const triV0: number[] = [];
+          const triV1: number[] = [];
+          const triV2: number[] = [];
+          const triExp: number[] = [];
+          const triNX: number[] = [];
+          const triNY: number[] = [];
+          const triNZ: number[] = [];
+          const pos = mesh.positions;
+          let totalExpected = 0;
+
+          for (let p = 0; p < mesh.polyLoopCounts.length; p++) {
+            const s = mesh.polyLoopStarts[p];
+            const c = mesh.polyLoopCounts[p];
+            if (c < 3) continue;
+            const i0 = mesh.loopVerts[s];
+            for (let k = 1; k < c - 1; k++) {
+              const i1 = mesh.loopVerts[s + k];
+              const i2 = mesh.loopVerts[s + k + 1];
+              const avgD = (vertDensity[i0] + vertDensity[i1] + vertDensity[i2]) / 3;
+              if (avgD <= 1e-6) continue;
+              const ax = pos[i1 * 3] - pos[i0 * 3];
+              const ay = pos[i1 * 3 + 1] - pos[i0 * 3 + 1];
+              const az = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
+              const bx = pos[i2 * 3] - pos[i0 * 3];
+              const by = pos[i2 * 3 + 1] - pos[i0 * 3 + 1];
+              const bz = pos[i2 * 3 + 2] - pos[i0 * 3 + 2];
+              const nx = ay * bz - az * by;
+              const ny = az * bx - ax * bz;
+              const nz = ax * by - ay * bx;
+              const crossLen = Math.hypot(nx, ny, nz);
+              if (crossLen <= 1e-10) continue;
+              const area = 0.5 * crossLen;
+              const exp = area * avgD;
+              if (exp <= 1e-8) continue;
+              triV0.push(i0);
+              triV1.push(i1);
+              triV2.push(i2);
+              triExp.push(exp);
+              triNX.push(nx / crossLen);
+              triNY.push(ny / crossLen);
+              triNZ.push(nz / crossLen);
+              totalExpected += exp;
+            }
+          }
+
+          if (triV0.length === 0 || totalExpected <= 1e-6) return finish(createEmptyGeometry());
+
+          const MAX_SCATTER_PTS = 18_000;
+          const probScale = totalExpected > MAX_SCATTER_PTS ? MAX_SCATTER_PTS / totalExpected : 1.0;
+
+          // Optional Poisson spatial hash grid
+          const useGrid = isPoisson && distMin > 1e-4;
+          const cellSize = useGrid ? distMin : 1;
+          const invCell = 1 / cellSize;
+          const distMinSq = distMin * distMin;
+          const grid = useGrid ? new Map<string, number[]>() : null;
+
+          const outPos: number[] = [];
+          const outNorm: number[] = [];
+          const outRot: number[] = [];
+          const attrKeys = Object.keys(mesh.pointFloatAttrs);
+          const outAttrs: Record<string, number[]> = {};
+          for (const ak of attrKeys) outAttrs[ak] = [];
+
+          let rng = ((seed ^ 0x9e3779b9) | 1) >>> 0;
+          const rand = () => {
+            rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+            return rng / 4294967296;
+          };
+
+          for (let t = 0; t < triV0.length; t++) {
+            const expected = triExp[t] * probScale;
+            const count = Math.floor(expected) + (rand() < expected - Math.floor(expected) ? 1 : 0);
+            if (count <= 0) continue;
+
+            const v0 = triV0[t], v1 = triV1[t], v2 = triV2[t];
+            const d0 = vertDensity[v0], d1 = vertDensity[v1], d2 = vertDensity[v2];
+            const maxD = Math.max(d0, d1, d2, 1e-8);
+            const nx = triNX[t], ny = triNY[t], nz = triNZ[t];
+            const baseEuler = alignEulerToVector([0, 0, 0], 1, [nx, ny, nz], 2, 0);
+
+            for (let j = 0; j < count; j++) {
+              let r1 = rand();
+              let r2 = rand();
+              if (r1 + r2 > 1) {
+                r1 = 1 - r1;
+                r2 = 1 - r2;
+              }
+              const r0 = 1 - r1 - r2;
+              // Rejection-sample intra-triangle density gradient cleanly
+              const localD = r0 * d0 + r1 * d1 + r2 * d2;
+              if (localD < maxD && rand() * maxD > localD) continue;
+
+              const px = r0 * pos[v0 * 3] + r1 * pos[v1 * 3] + r2 * pos[v2 * 3];
+              const py = r0 * pos[v0 * 3 + 1] + r1 * pos[v1 * 3 + 1] + r2 * pos[v2 * 3 + 1];
+              const pz = r0 * pos[v0 * 3 + 2] + r1 * pos[v1 * 3 + 2] + r2 * pos[v2 * 3 + 2];
+
+              if (grid) {
+                const cx = Math.floor(px * invCell);
+                const cy = Math.floor(py * invCell);
+                const cz = Math.floor(pz * invCell);
+                let tooClose = false;
+                for (let dz = -1; dz <= 1 && !tooClose; dz++) {
+                  for (let dy = -1; dy <= 1 && !tooClose; dy++) {
+                    for (let dx = -1; dx <= 1; dx++) {
+                      const bucket = grid.get(`${cx + dx},${cy + dy},${cz + dz}`);
+                      if (!bucket) continue;
+                      for (let bi = 0; bi < bucket.length; bi++) {
+                        const pi = bucket[bi] * 3;
+                        const ddx = outPos[pi] - px;
+                        const ddy = outPos[pi + 1] - py;
+                        const ddz = outPos[pi + 2] - pz;
+                        if (ddx * ddx + ddy * ddy + ddz * ddz < distMinSq) {
+                          tooClose = true;
+                          break;
+                        }
+                      }
+                      if (tooClose) break;
+                    }
+                  }
+                }
+                if (tooClose) continue;
+                const key = `${cx},${cy},${cz}`;
+                const ptIdx = Math.floor(outPos.length / 3);
+                let b = grid.get(key);
+                if (!b) {
+                  b = [];
+                  grid.set(key, b);
+                }
+                b.push(ptIdx);
+              }
+
+              outPos.push(px, py, pz);
+              outNorm.push(nx, ny, nz);
+              outRot.push(baseEuler[0], baseEuler[1], baseEuler[2]);
+              for (const ak of attrKeys) {
+                const srcA = mesh.pointFloatAttrs[ak];
+                outAttrs[ak].push(r0 * (srcA[v0] ?? 0) + r1 * (srcA[v1] ?? 0) + r2 * (srcA[v2] ?? 0));
+              }
+            }
+          }
+
+          const ptFloatAttrs: Record<string, Float32Array> = {};
+          for (const ak of attrKeys) ptFloatAttrs[ak] = new Float32Array(outAttrs[ak]);
+          const normArr = new Float32Array(outNorm);
+          const rotArr = new Float32Array(outRot);
+          const ptVec3Attrs: Record<string, Float32Array> = {
+            [`__dpf_normal_${node.id}`]: normArr,
+            [`__dpf_rot_${node.id}`]: rotArr,
+          };
+
+          return finish({
+            mesh: null,
+            curves: [],
+            points: {
+              positions: new Float32Array(outPos),
+              normals: normArr,
+              rotations: rotArr,
+              pointFloatAttrs: ptFloatAttrs,
+              pointVec3Attrs: ptVec3Attrs,
+            },
+            instances: [],
+          });
+        }
+
+        case 'GeometryNodeDeleteGeometry': {
+          supportedOps++;
+          const base = evalGeometrySocket(scope, node, findInputSocket(node, ['Geometry'], 0));
+          const selSock = findInputSocket(node, ['Selection']);
+          if (!selSock) return finish(base);
+
+          // Point cloud filtering (used by NTMoss to carve directional + noisy moss patches!)
+          if (base.points && base.points.positions.length >= 3) {
+            const pc = base.points;
+            const n = Math.floor(pc.positions.length / 3);
+            const fCtx = makePointCloudFieldCtx(pc);
+            const kept: number[] = [];
+            for (let i = 0; i < n; i++) {
+              const del = coerceBool(evalSocket(scope, node, selSock, fCtx, i, true));
+              if (!del) kept.push(i);
+            }
+            const kn = kept.length;
+            const nextPos = new Float32Array(kn * 3);
+            const nextNorm = new Float32Array(kn * 3);
+            const nextRot = pc.rotations ? new Float32Array(kn * 3) : undefined;
+            const nextPF: Record<string, Float32Array> = {};
+            const nextPV: Record<string, Float32Array> = {};
+            for (const k of Object.keys(pc.pointFloatAttrs)) nextPF[k] = new Float32Array(kn);
+            for (const k of Object.keys(pc.pointVec3Attrs)) nextPV[k] = new Float32Array(kn * 3);
+            for (let oi = 0; oi < kn; oi++) {
+              const si = kept[oi];
+              nextPos[oi * 3] = pc.positions[si * 3];
+              nextPos[oi * 3 + 1] = pc.positions[si * 3 + 1];
+              nextPos[oi * 3 + 2] = pc.positions[si * 3 + 2];
+              nextNorm[oi * 3] = pc.normals[si * 3];
+              nextNorm[oi * 3 + 1] = pc.normals[si * 3 + 1];
+              nextNorm[oi * 3 + 2] = pc.normals[si * 3 + 2];
+              if (nextRot && pc.rotations) {
+                nextRot[oi * 3] = pc.rotations[si * 3];
+                nextRot[oi * 3 + 1] = pc.rotations[si * 3 + 1];
+                nextRot[oi * 3 + 2] = pc.rotations[si * 3 + 2];
+              }
+              for (const [k, src] of Object.entries(pc.pointFloatAttrs)) nextPF[k][oi] = src[si];
+              for (const [k, src] of Object.entries(pc.pointVec3Attrs)) {
+                nextPV[k][oi * 3] = src[si * 3];
+                nextPV[k][oi * 3 + 1] = src[si * 3 + 1];
+                nextPV[k][oi * 3 + 2] = src[si * 3 + 2];
+              }
+            }
+            base.points = {
+              positions: nextPos,
+              normals: nextNorm,
+              rotations: nextRot,
+              pointFloatAttrs: nextPF,
+              pointVec3Attrs: nextPV,
+            };
+          }
+
+          // Mesh vertex/face deletion
+          if (base.mesh && base.mesh.positions.length >= 3) {
+            const m = base.mesh;
+            const tv = Math.floor(m.positions.length / 3);
+            const fCtx = makeMeshFieldCtx(m, 'POINT');
+            const delVert = new Uint8Array(tv);
+            for (let v = 0; v < tv; v++) {
+              delVert[v] = coerceBool(evalSocket(scope, node, selSock, fCtx, v, true)) ? 1 : 0;
+            }
+            const keptPolys: number[] = [];
+            for (let p = 0; p < m.polyLoopCounts.length; p++) {
+              const s = m.polyLoopStarts[p];
+              const c = m.polyLoopCounts[p];
+              let ok = true;
+              for (let k = 0; k < c; k++) {
+                if (delVert[m.loopVerts[s + k]]) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) keptPolys.push(p);
+            }
+            if (keptPolys.length < m.polyLoopCounts.length) {
+              let totLoop = 0;
+              for (const p of keptPolys) totLoop += m.polyLoopCounts[p];
+              const loopVerts = new Int32Array(totLoop);
+              const polyLoopStarts = new Int32Array(keptPolys.length);
+              const polyLoopCounts = new Int32Array(keptPolys.length);
+              const polyMatIndex = new Int16Array(keptPolys.length);
+              const polySmooth = new Uint8Array(keptPolys.length);
+              let lc = 0;
+              for (let i = 0; i < keptPolys.length; i++) {
+                const p = keptPolys[i];
+                const s = m.polyLoopStarts[p];
+                const c = m.polyLoopCounts[p];
+                polyLoopStarts[i] = lc;
+                polyLoopCounts[i] = c;
+                polyMatIndex[i] = m.polyMatIndex[p];
+                polySmooth[i] = m.polySmooth[p];
+                for (let k = 0; k < c; k++) loopVerts[lc++] = m.loopVerts[s + k];
+              }
+              base.mesh = { ...m, loopVerts, polyLoopStarts, polyLoopCounts, polyMatIndex, polySmooth };
+            }
+          }
+
+          return finish(base);
+        }
+
+        case 'GeometryNodePointsToVolume': {
+          supportedOps++;
+          const ptsGeo = evalGeometrySocket(scope, node, findInputSocket(node, ['Points', 'Geometry'], 0));
+          const pc: GNPointCloudComp | null =
+            ptsGeo.points ??
+            (ptsGeo.mesh
+              ? {
+                  positions: ptsGeo.mesh.positions,
+                  normals: computeMeshPointNormals(ptsGeo.mesh),
+                  pointFloatAttrs: ptsGeo.mesh.pointFloatAttrs,
+                  pointVec3Attrs: ptsGeo.mesh.pointVec3Attrs,
+                }
+              : null);
+          if (!pc || pc.positions.length < 3) return finish(createEmptyGeometry());
+
+          const n = Math.floor(pc.positions.length / 3);
+          const fCtx = makePointCloudFieldCtx(pc);
+          const radSock = findInputSocket(node, ['Radius']);
+          const radii = new Float32Array(n);
+          for (let i = 0; i < n; i++) {
+            radii[i] = Math.max(1e-4, coerceNumber(evalSocket(scope, node, radSock, fCtx, i, 0.05), 0.05));
+          }
+          const density = evalNum(scope, node, ['Density'], null, 0, 1.0);
+          const voxelSize = evalNum(scope, node, ['Voxel Size'], null, 0, 0.05);
+          const voxelAmount = evalNum(scope, node, ['Voxel Amount'], null, 0, 64);
+          const resMode = node.storage?.pointsToVolumeResMode ?? 0;
+          const vol = buildPointsToVolumeComp(pc, radii, density, voxelSize, voxelAmount, resMode);
+          return finish({ mesh: null, curves: [], points: null, volume: vol, instances: [] });
+        }
+
+        case 'GeometryNodeVolumeToMesh': {
+          supportedOps++;
+          const volGeo = evalGeometrySocket(scope, node, findInputSocket(node, ['Volume', 'Geometry'], 0));
+          if (!volGeo.volume) return finish(createEmptyGeometry());
+          const threshold = evalNum(scope, node, ['Threshold'], null, 0, 0.1);
+          const mesh = extractVolumeToMeshComp(volGeo.volume, threshold);
+          return finish({ mesh, curves: [], points: null, instances: [] });
+        }
+
+        case 'GeometryNodeLegacyAttributeFill': {
+          supportedOps++;
+          const base = evalGeometrySocket(scope, node, findInputSocket(node, ['Geometry'], 0));
+          const attrName = evalStr(scope, node, ['Attribute'], '');
+          if (attrName && base.mesh) {
+            const tv = Math.floor(base.mesh.positions.length / 3);
+            const val = evalNum(scope, node, ['Value'], null, 0, 0);
+            const arr = new Float32Array(tv);
+            arr.fill(val);
+            base.mesh.pointFloatAttrs[attrName] = arr;
+          }
+          return finish(base);
         }
 
         case 'GeometryNodeRealizeInstances': {
@@ -3533,6 +4351,7 @@ export class GeoNodesVM {
         geometry: createEmptyGeometry(),
         realizedMesh: emptyRaw,
         parts: [{ rawMesh: emptyRaw, localMatrixBlender: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }],
+        instanceBatches: [],
         supportedOps: 0,
         unsupportedOps: 1,
       };
@@ -3547,8 +4366,14 @@ export class GeoNodesVM {
     };
     rootInputs.set('Geometry', inputGeom);
     rootInputs.set('Input_0', inputGeom);
+    rootInputs.set('Input_1', inputGeom);
     for (const [k, v] of Object.entries(this.program.modifierInputs)) {
       rootInputs.set(k, v);
+    }
+    if (this.program.inputAttributeMap) {
+      for (const [k, attrName] of Object.entries(this.program.inputAttributeMap)) {
+        rootInputs.set(k, { __attrRef: attrName, kind: 'float' as const });
+      }
     }
 
     const rootScope: EvalScope = {
@@ -3592,22 +4417,56 @@ export class GeoNodesVM {
       if (outGeo.mesh) writeAttrToMesh(outGeo.mesh);
     }
 
-    // Build realized combined mesh AND local-space parts (keeps small instance sets like Plate centered!)
-    const realizedComp = realizeGeometry(outGeo).mesh;
+    // Separate GPU-batchable prototype instances (e.g. leaves & moss tufts!) from realized geometry
+    const protoBuckets = new Map<string, { objectName: string; mats: number[] }>();
+    const nonProtoInstances: GNInstanceEntry[] = [];
+    for (const inst of outGeo.instances) {
+      if (inst.prototypeObjectAddressHex) {
+        let b = protoBuckets.get(inst.prototypeObjectAddressHex);
+        if (!b) {
+          b = { objectName: inst.prototypeObjectName ?? 'Instance', mats: [] };
+          protoBuckets.set(inst.prototypeObjectAddressHex, b);
+        }
+        for (let k = 0; k < 16; k++) b.mats.push(inst.matrixBlender[k]);
+      } else {
+        nonProtoInstances.push(inst);
+      }
+    }
+    const instanceBatches: GeoNodesVMInstanceBatch[] = [];
+    for (const [objectAddressHex, b] of protoBuckets.entries()) {
+      const count = Math.floor(b.mats.length / 16);
+      if (count > 0) {
+        instanceBatches.push({
+          objectAddressHex,
+          objectName: b.objectName,
+          matricesBlender: new Float32Array(b.mats),
+          count,
+        });
+      }
+    }
+
+    // Build realized combined mesh AND local-space parts for non-prototype geometry
+    const nonProtoGeo: GNGeometry = {
+      mesh: outGeo.mesh,
+      curves: outGeo.curves,
+      points: outGeo.points,
+      instances: nonProtoInstances,
+    };
+    const realizedComp = realizeGeometry(nonProtoGeo).mesh;
     const realizedMesh = realizedComp
       ? meshCompToRawMesh(realizedComp, this.program.objectName, materialAddrByName)
       : meshCompToRawMesh(buildMeshComp([], [], false), this.program.objectName, materialAddrByName);
 
     const parts: GeoNodesEvalPart[] = [];
     const identityMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    if (outGeo.instances.length > 0 && outGeo.instances.length <= 8 && outGeo.mesh) {
+    if (nonProtoInstances.length > 0 && nonProtoInstances.length <= 8 && outGeo.mesh) {
       // Keep top-level mesh + each top-level instance in its own local space (preserves TexCoord.Object on Plate!)
       parts.push({
         rawMesh: meshCompToRawMesh(outGeo.mesh, `${this.program.objectName}_mesh`, materialAddrByName),
         localMatrixBlender: identityMat,
       });
-      for (let ii = 0; ii < outGeo.instances.length; ii++) {
-        const inst = outGeo.instances[ii];
+      for (let ii = 0; ii < nonProtoInstances.length; ii++) {
+        const inst = nonProtoInstances[ii];
         const instMesh = realizeGeometry(inst.geometry).mesh;
         if (instMesh && instMesh.polyLoopCounts.length > 0) {
           parts.push({
@@ -3624,6 +4483,7 @@ export class GeoNodesVM {
       geometry: outGeo,
       realizedMesh,
       parts,
+      instanceBatches,
       supportedOps,
       unsupportedOps,
     };

@@ -80,6 +80,9 @@ export class GeometryOptimizer {
           const safeName = attrName.replace(/[^a-zA-Z0-9_]/g, '_');
           if (safeName) {
             geom.setAttribute(`aBlendAttr_${safeName}`, bufAttr);
+            if (attrData.itemSize === 3) {
+              geom.setAttribute(`aBlendAttrV_${safeName}`, bufAttr);
+            }
           }
         }
       }

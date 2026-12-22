@@ -1,4 +1,4 @@
-import { readPointerStruct } from './sdna.js';
+import { readPointerStruct, resolveBlock } from './sdna.js';
 import type {
   BlendFile,
   BlendImageData,
@@ -8,6 +8,9 @@ import type {
   ProceduralNodeSocketIR,
   ProceduralShaderIR,
 } from '../core/types.js';
+
+/** Blender `DNA_node_types.h`: `NODE_MUTED = (1 << 9) = 0x200` (512). */
+const NODE_MUTED_FLAG = 0x200;
 
 const PROCEDURAL_GENERATOR_NODES = new Set([
   'ShaderNodeTexNoise',
@@ -24,10 +27,16 @@ const PROCEDURAL_GENERATOR_NODES = new Set([
   'ShaderNodeAmbientOcclusion',
   'ShaderNodeNewGeometry',
   'ShaderNodeAttribute',
+  'ShaderNodeVertexColor',
   'ShaderNodeMixShader',
   'ShaderNodeAddShader',
   'ShaderNodeEmission',
   'ShaderNodeBsdfTransparent',
+  'ShaderNodeBsdfRefraction',
+  'ShaderNodeBsdfTranslucent',
+  'ShaderNodeSubsurfaceScattering',
+  'ShaderNodeRGBCurve',
+  'ShaderNodeVectorRotate',
   'GeometryNodeInputSceneTime',
   'ShaderNodeMath',
   'ShaderNodeVectorMath',
@@ -95,6 +104,63 @@ function readColorBand(
   }
   stops.sort((a, b) => a.position - b.position);
   return { interpolation: ipotype, stops };
+}
+
+/**
+ * Reads Blender `CurveMapping.cm[0..3]` (`[R, G, B, Combined]`) control points (`CurveMapPoint[]`)
+ * so `ShaderNodeRGBCurve` compiles accurately in WebGL GLSL.
+ */
+function readCurveMapping(
+  file: BlendFile,
+  addr: bigint,
+  ownerAddress: bigint,
+): Array<Array<[number, number]>> | undefined {
+  if (addr === 0n) return undefined;
+  const cm = readPointerStruct(file, addr, 'CurveMapping', ownerAddress);
+  if (!cm) return undefined;
+  const cmField = cm.field('cm');
+  const curveMapStruct = file.dna.structsByName.get('CurveMap');
+  const ptStruct = file.dna.structsByName.get('CurveMapPoint');
+  if (!cmField || !curveMapStruct || !ptStruct) return undefined;
+
+  const totOff = curveMapStruct.fieldMap.get('totpoint')?.offset ?? 0;
+  const curvePtrOff = curveMapStruct.fieldMap.get('curve')?.offset ?? -1;
+  const xOff = ptStruct.fieldMap.get('x')?.offset ?? 0;
+  const yOff = ptStruct.fieldMap.get('y')?.offset ?? 4;
+  if (curvePtrOff < 0) return undefined;
+
+  const le = file.header.endianness === 'little';
+  const ptrSize = file.header.pointerSize;
+  const curves: Array<Array<[number, number]>> = [];
+  let hasAnyNonIdentity = false;
+
+  for (let ch = 0; ch < 4; ch++) {
+    const chBase = cm.baseOffset + cmField.offset + ch * curveMapStruct.size;
+    const tot = Math.max(0, Math.min(32, file.source.getInt16(chBase + totOff, le)));
+    const ptPtr =
+      ptrSize === 8
+        ? file.source.getBigUint64(chBase + curvePtrOff, le)
+        : BigInt(file.source.getUint32(chBase + curvePtrOff, le));
+    const pts: Array<[number, number]> = [];
+    if (tot > 0 && ptPtr !== 0n) {
+      const ptBlk = resolveBlock(file, ptPtr, cm.ownerAddress);
+      if (ptBlk && ptBlk.size >= tot * ptStruct.size) {
+        const { view, offset } = file.source.sliceView(ptBlk.dataOffset, tot * ptStruct.size);
+        for (let i = 0; i < tot; i++) {
+          const o = offset + i * ptStruct.size;
+          const x = view.getFloat32(o + xOff, le);
+          const y = view.getFloat32(o + yOff, le);
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            pts.push([x, y]);
+            if (Math.abs(x - y) > 1e-3) hasAnyNonIdentity = true;
+          }
+        }
+        pts.sort((a, b) => a[0] - b[0]);
+      }
+    }
+    curves.push(pts);
+  }
+  return hasAnyNonIdentity ? curves : undefined;
 }
 
 function readSocketDefault(
@@ -183,12 +249,10 @@ function serializeTreeInternal(
     const id = `${prefix}n${counter++}`;
     const idname = nr.string('idname');
     const name = nr.string('name') || idname;
+    const isMuted = (nr.int('flag', 0) & NODE_MUTED_FLAG) !== 0;
     nodeIdByAddr.set(addr, id);
 
-    if (idname === 'ShaderNodeOutputMaterial' && !outputNodeId) {
-      outputNodeId = id;
-    }
-    if (PROCEDURAL_GENERATOR_NODES.has(idname)) {
+    if (PROCEDURAL_GENERATOR_NODES.has(idname) && !isMuted) {
       hasProceduralGenerator = true;
     }
 
@@ -204,10 +268,9 @@ function serializeTreeInternal(
           name: sName,
           identifier: sIdent,
           type: mapSocketType(stype),
-          defaultValue:
-            field === 'inputs'
-              ? readSocketDefault(file, stype, sr.ptr('default_value'), treeOwner)
-              : null,
+          // Read default_value on BOTH inputs and outputs so ShaderNodeRGB, ShaderNodeValue,
+          // and FunctionNodeInputVector preserve their live Blender values!
+          defaultValue: readSocketDefault(file, stype, sr.ptr('default_value'), treeOwner),
         });
       }
       return list;
@@ -219,6 +282,7 @@ function serializeTreeInternal(
       name,
       custom1: nr.int('custom1', 0),
       custom2: nr.int('custom2', 0),
+      ...(isMuted ? { muted: true } : {}),
       inputs: readSockets('inputs'),
       outputs: readSockets('outputs'),
     };
@@ -230,13 +294,18 @@ function serializeTreeInternal(
         nodeIR.imageName = img.name;
         nodeIR.imageAddress = img.address.toString(16);
       }
-    } else if (idname === 'ShaderNodeGroup' && idPtr !== 0n) {
+    } else if (idname === 'ShaderNodeGroup' && idPtr !== 0n && !isMuted) {
       groupNodeSubtrees.set(id, { idPtr, node: nodeIR });
     }
 
     const storagePtr = nr.ptr('storage');
     if (idname === 'ShaderNodeValToRGB' && storagePtr !== 0n) {
       nodeIR.colorRamp = readColorBand(file, storagePtr, treeOwner);
+    } else if (idname === 'ShaderNodeRGBCurve' && storagePtr !== 0n) {
+      nodeIR.rgbCurves = readCurveMapping(file, storagePtr, treeOwner);
+    } else if (idname === 'ShaderNodeVertexColor' && storagePtr !== 0n) {
+      const vcs = readPointerStruct(file, storagePtr, 'NodeShaderVertexColor', treeOwner);
+      nodeIR.attributeName = vcs?.string('layer_name') ?? '';
     } else if (idname === 'ShaderNodeMapping' && storagePtr !== 0n) {
       const tm = readPointerStruct(file, storagePtr, 'TexMapping', treeOwner);
       if (tm) {
@@ -309,6 +378,18 @@ function serializeTreeInternal(
       toNode,
       toSocket: socketIdentByAddr.get(ts) ?? '',
     });
+  }
+
+  // Pick the best active Material Output (prefer connected Surface with target ALL=0 > EEVEE=1 > CYCLES=2)
+  const matOutputs = nodes.filter((n) => n.idname === 'ShaderNodeOutputMaterial' && !n.muted);
+  if (matOutputs.length > 0) {
+    const scoreOutput = (o: ProceduralNodeIR): number => {
+      const hasSurface = links.some((l) => l.toNode === o.id && l.toSocket === 'Surface');
+      const targetScore = o.custom1 === 0 ? 3 : o.custom1 === 1 ? 2 : 1; // ALL > EEVEE > CYCLES
+      return (hasSurface ? 10 : 0) + targetScore;
+    };
+    matOutputs.sort((a, b) => scoreOutput(b) - scoreOutput(a));
+    outputNodeId = matOutputs[0].id;
   }
 
   // Inline `ShaderNodeGroup` subtrees cleanly so nested Blender shader groups compile natively!
@@ -400,25 +481,38 @@ function serializeTreeInternal(
       }
     }
 
-    // Rewire outer links that came FROM a flattened group node
-    const finalLinks: ProceduralLinkIR[] = [];
+    // Rewire ALL links (both outer `links` AND group-to-group `rewrittenLinks`!) whose
+    // `fromNode` points to a flattened `ShaderNodeGroup` node, chasing multi-hop group chains!
+    const combinedLinks: ProceduralLinkIR[] = [];
     for (const l of links) {
       if (groupNodesById.has(l.toNode)) continue; // already wired into inner subtree
-      if (groupNodesById.has(l.fromNode)) {
-        const innerSrc = groupOutputResolvers.get(`${l.fromNode}:${l.fromSocket}`);
-        if (innerSrc) {
-          finalLinks.push({
-            fromNode: innerSrc.fromNode,
-            fromSocket: innerSrc.fromSocket,
-            toNode: l.toNode,
-            toSocket: l.toSocket,
-          });
-        }
-        continue;
-      }
-      finalLinks.push(l);
+      combinedLinks.push(l);
     }
-    finalLinks.push(...rewrittenLinks);
+    combinedLinks.push(...rewrittenLinks);
+
+    const finalLinks: ProceduralLinkIR[] = [];
+    for (const l of combinedLinks) {
+      let curFromNode = l.fromNode;
+      let curFromSocket = l.fromSocket;
+      let hops = 0;
+      while (groupNodesById.has(curFromNode) && hops++ < 16) {
+        const innerSrc = groupOutputResolvers.get(`${curFromNode}:${curFromSocket}`);
+        if (!innerSrc) {
+          curFromNode = '';
+          break;
+        }
+        curFromNode = innerSrc.fromNode;
+        curFromSocket = innerSrc.fromSocket;
+      }
+      if (curFromNode) {
+        finalLinks.push({
+          fromNode: curFromNode,
+          fromSocket: curFromSocket,
+          toNode: l.toNode,
+          toSocket: l.toSocket,
+        });
+      }
+    }
 
     const keptNodes = nodes.filter((n) => !groupNodesById.has(n.id));
     keptNodes.push(...extraNodes);

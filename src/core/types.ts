@@ -205,6 +205,8 @@ export interface RawMeshData {
   /** Optional named edge-domain boolean tear mask / edge list for cloth tearing. */
   edgeVerts?: Int32Array | null;
   tearEdgeMask?: Uint8Array | null;
+  /** Blender 3.0–5.x `Mesh.vertex_group_names` (authoritative when `Object.defbase` is empty). */
+  vertexGroupNames?: string[];
 }
 
 export interface BlendMeshData {
@@ -224,6 +226,13 @@ export interface BlendMeshData {
   keyAddress: bigint;
 }
 
+export interface BlendUdimTile {
+  /** Blender UDIM tile number (`1001`, `1002`, `1003`, ...). */
+  tileNumber: number;
+  bytes: Uint8Array;
+  mimeType: string;
+}
+
 export interface BlendImageData {
   name: string;
   address: bigint;
@@ -233,6 +242,8 @@ export interface BlendImageData {
   colorspace: string;
   isHdr: boolean;
   bytes: Uint8Array | null;
+  /** Optional multi-tile UDIM packed image payloads (`IMA_SRC_TILED = 6`). */
+  udimTiles?: BlendUdimTile[];
 }
 
 export interface TextureTransform2D {
@@ -287,6 +298,10 @@ export interface ProceduralNodeIR {
   waveType?: number;
   waveProfile?: number;
   gradientType?: number;
+  /** True when `bNode.flag & NODE_MUTED (0x200)` is set in Blender. */
+  muted?: boolean;
+  /** Up to 4 curves `[R, G, B, Combined]` from `CurveMapping` for `ShaderNodeRGBCurve`. */
+  rgbCurves?: Array<Array<[number, number]>>;
   inputs: ProceduralNodeSocketIR[];
   outputs: ProceduralNodeSocketIR[];
 }
@@ -678,6 +693,8 @@ export interface BlendAnimationClip {
   format: 'legacy' | 'slotted';
   duration: number;
   channels: BlendKeyframeChannel[];
+  /** True when extracted from a standalone/pose library `AC` action not directly bound to `Object.adt.action`. */
+  isLibraryAction?: boolean;
 }
 
 export interface BlendObjectData {
@@ -757,6 +774,8 @@ export interface ParsedImage {
   isHdr: boolean;
   /** Compact standalone Uint8Array (never sharing the full .blend ArrayBuffer). */
   bytes: Uint8Array | null;
+  /** Optional multi-tile UDIM packed image payloads (`1001`, `1002`, `1003`, ...). */
+  udimTiles?: BlendUdimTile[];
 }
 
 export interface ParsedMaterial {
@@ -901,6 +920,8 @@ export interface ParsedSkinBinding {
   armatureNodeId: number;
   armatureId: number;
   inverseBindMatrices: Float32Array;
+  /** Compact mapping from local vertex joint index `0..K-1` -> armature bone index `0..N-1`. */
+  boneIndices?: number[];
 }
 
 export interface ParsedSceneNode {
@@ -994,6 +1015,11 @@ export interface GNNodeStorageIR {
   mixBlendType?: number;
   mixClampResult?: boolean;
   subdivUvSmooth?: number;
+  deleteDomain?: number;
+  deleteMode?: number;
+  randomDataType?: number;
+  pointsToVolumeResMode?: number;
+  volumeToMeshResMode?: number;
 }
 
 export interface GNNodeIR {
@@ -1037,12 +1063,28 @@ export interface GNBaseMeshSnapshot {
   polySmooth: Uint8Array;
   loopUVsBlender: Float32Array | null;
   materialNames: (string | null)[];
+  /** Optional point-domain float attributes (e.g. vertex group weights like `"Leaves"`, `"Moss"`). */
+  pointFloatAttrs?: Record<string, Float32Array>;
 }
 
 export interface GNObjectRefSnapshot {
   name: string;
   matrixWorldBlender: number[];
   mesh?: GNBaseMeshSnapshot | null;
+}
+
+export interface GNCollectionMemberSnapshot {
+  objectName: string;
+  objectAddressHex?: string;
+  meshKey: string;
+  matrixBlender: number[];
+}
+
+export interface GNCollectionRefSnapshot {
+  name: string;
+  instanceOffset: [number, number, number];
+  /** Top-level children grouped so `Separate Children` picks individual leaf/moss prototypes cleanly. */
+  children: GNCollectionMemberSnapshot[][];
 }
 
 export interface ParsedGeoNodesProgram {
@@ -1052,12 +1094,15 @@ export interface ParsedGeoNodesProgram {
   rootTreeId: string;
   trees: Record<string, GNTreeIR>;
   modifierInputs: Record<string, number | boolean | number[] | string | null>;
+  inputAttributeMap?: Record<string, string>;
   outputAttributeMap: Record<string, string>;
   hasSceneTime: boolean;
   hasSimulationZone: boolean;
   hasRepeatZone: boolean;
   referencedObjectNames: string[];
   referencedObjects: Record<string, GNObjectRefSnapshot>;
+  referencedCollections?: Record<string, GNCollectionRefSnapshot>;
+  collectionMeshes?: Record<string, GNBaseMeshSnapshot>;
   objectMatrixBlender: number[];
   baseMesh: GNBaseMeshSnapshot;
   materialIdByName: Record<string, number>;
@@ -1103,6 +1148,8 @@ export interface ParsedAnimationClip {
   format: 'legacy' | 'slotted';
   duration: number;
   tracks: ParsedAnimationTrack[];
+  /** True for standalone/Action-Constraint pose library clips (selectable, not auto-played over rest pose). */
+  isLibraryAction?: boolean;
 }
 
 export type FluidDomainType = 'LIQUID' | 'GAS';

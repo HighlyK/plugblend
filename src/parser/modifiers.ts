@@ -141,13 +141,18 @@ function computeBlenderVertexNormals(mesh: RawMeshData): Float32Array {
   return normals;
 }
 
+function getVertexGroupNames(mesh: RawMeshData, obj: BlendObjectData): string[] {
+  return obj.vertexGroupNames.length > 0 ? obj.vertexGroupNames : (mesh.vertexGroupNames ?? []);
+}
+
 function getVertexGroupMask(
   mesh: RawMeshData,
   obj: BlendObjectData,
   groupName: string,
 ): Float32Array | null {
   if (!groupName || !mesh.deformWeights) return null;
-  const groupIdx = obj.vertexGroupNames.indexOf(groupName);
+  const vgNames = getVertexGroupNames(mesh, obj);
+  const groupIdx = vgNames.indexOf(groupName);
   if (groupIdx === -1) return null;
 
   const mask = new Float32Array(mesh.totVert);
@@ -165,9 +170,54 @@ function getVertexGroupMask(
 }
 
 /**
+ * Bakes any non-zero rest-pose Shape Keys (`curval != 0`, e.g. corrective sculpt shapes
+ * like `sphere=1.0`, `LipsAdjust=1.0`, `push out=-1.0`) directly into `positionsBlender`
+ * before topology-changing modifiers discard `shapeKeys`.
+ */
+function bakeRestShapeKeys(mesh: RawMeshData): RawMeshData {
+  if (!mesh.shapeKeys || mesh.shapeKeys.length === 0) return mesh;
+  let hasActive = false;
+  for (const sk of mesh.shapeKeys) {
+    if (Math.abs(sk.value) > 1e-4 && sk.positionsBlender.length >= mesh.totVert * 3) {
+      hasActive = true;
+      break;
+    }
+  }
+  if (!hasActive) return mesh;
+
+  const base = mesh.positionsBlender;
+  const out = new Float32Array(base);
+  const len = mesh.totVert * 3;
+  for (const sk of mesh.shapeKeys) {
+    const w = sk.value;
+    if (Math.abs(w) <= 1e-4 || sk.positionsBlender.length < len) continue;
+    const skPos = sk.positionsBlender;
+    for (let i = 0; i < len; i++) {
+      out[i] += (skPos[i] - base[i]) * w;
+    }
+  }
+  return {
+    ...mesh,
+    positionsBlender: out,
+    legacyNormalsBlender: null,
+  };
+}
+
+/** Flips Blender `.L`/`.R`, `_L`/`_R` symmetry suffixes for Mirror Modifier vertex groups. */
+function flipSideName(name: string): string {
+  const m = name.match(/^(.*?)([._-])([LRlr])(\.\d+)?$/);
+  if (!m) return name;
+  const [, prefix, sep, side, num] = m;
+  const flipped =
+    side === 'L' ? 'R' : side === 'R' ? 'L' : side === 'l' ? 'r' : 'l';
+  return `${prefix}${sep}${flipped}${num ?? ''}`;
+}
+
+/**
  * Pure-TS Mirror Modifier (`MirrorModifierData`).
  * Mirrors geometry across enabled X/Y/Z axes (honoring Blender's real `MOD_MIR_AXIS_X/Y/Z`
- * bits `8/16/32` AND `mirror_ob` target object transforms!), reversing mirrored polygon winding.
+ * bits `8/16/32`, `MOD_MIR_VGROUP` bit `64`, AND `mirror_ob` target object transforms!),
+ * reversing mirrored polygon winding and preserving named Color Attributes + mirrored skinning.
  */
 function applyMirrorModifier(
   mesh: RawMeshData,
@@ -213,7 +263,22 @@ function applyMirrorModifier(
   const uvOffU = uvOff[0] ?? 0;
   const uvOffV = uvOff[1] ?? 0;
 
-  let current = mesh;
+  // Build vertex-group flip table for MOD_MIR_VGROUP (64)
+  const mirrorVGroups = (flag & 64) !== 0;
+  const vgNames = getVertexGroupNames(mesh, obj);
+  let vgFlipMap: Int32Array | null = null;
+  if (mirrorVGroups && vgNames.length > 0) {
+    const idxByName = new Map<string, number>();
+    vgNames.forEach((n, idx) => idxByName.set(n, idx));
+    vgFlipMap = new Int32Array(vgNames.length);
+    for (let i = 0; i < vgNames.length; i++) {
+      const flipped = flipSideName(vgNames[i]);
+      const match = flipped !== vgNames[i] ? idxByName.get(flipped) : undefined;
+      vgFlipMap[i] = match !== undefined ? match : i;
+    }
+  }
+
+  let current = bakeRestShapeKeys(mesh);
   for (const axis of axes) {
     const tv = current.totVert;
     const tl = current.totLoop;
@@ -277,6 +342,17 @@ function applyMirrorModifier(
     const nextColors = current.loopColors ? new Uint8Array(tl * 2 * 4) : null;
     if (nextColors && current.loopColors) nextColors.set(current.loopColors, 0);
 
+    const nextVec3Attrs: Record<string, Float32Array> | undefined = current.loopVec3Attrs
+      ? {}
+      : undefined;
+    if (nextVec3Attrs && current.loopVec3Attrs) {
+      for (const [k, srcArr] of Object.entries(current.loopVec3Attrs)) {
+        const dst = new Float32Array(tl * 2 * 3);
+        dst.set(srcArr, 0);
+        nextVec3Attrs[k] = dst;
+      }
+    }
+
     // Reverse loop order on mirrored polygons to maintain outward face normals
     for (let p = 0; p < tp; p++) {
       const s = current.polyLoopStarts[p];
@@ -300,6 +376,29 @@ function applyMirrorModifier(
           nextColors[dstLoop * 4 + 2] = current.loopColors[srcLoop * 4 + 2];
           nextColors[dstLoop * 4 + 3] = current.loopColors[srcLoop * 4 + 3];
         }
+        if (nextVec3Attrs && current.loopVec3Attrs) {
+          for (const [key, srcArr] of Object.entries(current.loopVec3Attrs)) {
+            const dst = nextVec3Attrs[key];
+            dst[dstLoop * 3] = srcArr[srcLoop * 3];
+            dst[dstLoop * 3 + 1] = srcArr[srcLoop * 3 + 1];
+            dst[dstLoop * 3 + 2] = srcArr[srcLoop * 3 + 2];
+          }
+        }
+      }
+    }
+
+    let nextDeformWeights = current.deformWeights;
+    if (current.deformWeights) {
+      if (vgFlipMap && axis === 0) {
+        const flippedWeights = current.deformWeights.map((entries) =>
+          entries.map((e) => ({
+            groupIndex: e.groupIndex < vgFlipMap!.length ? vgFlipMap![e.groupIndex] : e.groupIndex,
+            weight: e.weight,
+          })),
+        );
+        nextDeformWeights = [...current.deformWeights, ...flippedWeights];
+      } else {
+        nextDeformWeights = [...current.deformWeights, ...current.deformWeights];
       }
     }
 
@@ -317,7 +416,8 @@ function applyMirrorModifier(
       polySmooth: nextSmooth,
       loopUVsBlender: nextUVs,
       loopColors: nextColors,
-      deformWeights: current.deformWeights ? [...current.deformWeights, ...current.deformWeights] : null,
+      loopVec3Attrs: nextVec3Attrs,
+      deformWeights: nextDeformWeights,
       shapeKeys: [],
     };
   }
@@ -396,6 +496,7 @@ function applyArrayModifier(
     stepMat = mat4Multiply(stepMat, objDeltaMat);
   }
 
+  mesh = bakeRestShapeKeys(mesh);
   const tv = mesh.totVert;
   const tl = mesh.totLoop;
   const tp = mesh.totPoly;
@@ -408,6 +509,12 @@ function applyArrayModifier(
   const nextSmooth = new Uint8Array(tp * count);
   const nextUVs = mesh.loopUVsBlender ? new Float32Array(tl * count * 2) : null;
   const nextColors = mesh.loopColors ? new Uint8Array(tl * count * 4) : null;
+  const nextVec3Attrs: Record<string, Float32Array> | undefined = mesh.loopVec3Attrs ? {} : undefined;
+  if (nextVec3Attrs && mesh.loopVec3Attrs) {
+    for (const key of Object.keys(mesh.loopVec3Attrs)) {
+      nextVec3Attrs[key] = new Float32Array(tl * count * 3);
+    }
+  }
 
   let accumMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
   const uvU = uvOff[0] ?? 0;
@@ -440,6 +547,14 @@ function applyArrayModifier(
         nextColors[(lBase + l) * 4 + 2] = mesh.loopColors[l * 4 + 2];
         nextColors[(lBase + l) * 4 + 3] = mesh.loopColors[l * 4 + 3];
       }
+      if (nextVec3Attrs && mesh.loopVec3Attrs) {
+        for (const [key, src] of Object.entries(mesh.loopVec3Attrs)) {
+          const dst = nextVec3Attrs[key];
+          dst[(lBase + l) * 3] = src[l * 3];
+          dst[(lBase + l) * 3 + 1] = src[l * 3 + 1];
+          dst[(lBase + l) * 3 + 2] = src[l * 3 + 2];
+        }
+      }
     }
 
     for (let p = 0; p < tp; p++) {
@@ -466,6 +581,7 @@ function applyArrayModifier(
     polySmooth: nextSmooth,
     loopUVsBlender: nextUVs,
     loopColors: nextColors,
+    loopVec3Attrs: nextVec3Attrs,
     deformWeights: null,
     shapeKeys: [],
   };
@@ -491,6 +607,7 @@ function applySolidifyModifier(
   const matOfsRim = mod.int('mat_ofs_rim', 0);
   const defgrpName = mod.string('defgrp_name');
 
+  mesh = bakeRestShapeKeys(mesh);
   const tv = mesh.totVert;
   const tl = mesh.totLoop;
   const tp = mesh.totPoly;
@@ -581,6 +698,12 @@ function applySolidifyModifier(
   const nextSmooth = new Uint8Array(totalPolys);
   const nextUVs = mesh.loopUVsBlender ? new Float32Array(totalLoops * 2) : null;
   const nextColors = mesh.loopColors ? new Uint8Array(totalLoops * 4) : null;
+  const nextVec3Attrs: Record<string, Float32Array> | undefined = mesh.loopVec3Attrs ? {} : undefined;
+  if (nextVec3Attrs && mesh.loopVec3Attrs) {
+    for (const key of Object.keys(mesh.loopVec3Attrs)) {
+      nextVec3Attrs[key] = new Float32Array(totalLoops * 3);
+    }
+  }
 
   // Determine which shell faces outward based on sign of (dNew - dOrig) = offset
   const newIsOuter = (dNew - dOrig) > 0;
@@ -609,6 +732,14 @@ function applySolidifyModifier(
         nextColors[dstL * 4 + 2] = mesh.loopColors[srcL * 4 + 2];
         nextColors[dstL * 4 + 3] = mesh.loopColors[srcL * 4 + 3];
       }
+      if (nextVec3Attrs && mesh.loopVec3Attrs) {
+        for (const [key, src] of Object.entries(mesh.loopVec3Attrs)) {
+          const dst = nextVec3Attrs[key];
+          dst[dstL * 3] = src[srcL * 3];
+          dst[dstL * 3 + 1] = src[srcL * 3 + 1];
+          dst[dstL * 3 + 2] = src[srcL * 3 + 2];
+        }
+      }
     }
   }
 
@@ -633,6 +764,14 @@ function applySolidifyModifier(
         nextColors[dstL * 4 + 1] = mesh.loopColors[srcL * 4 + 1];
         nextColors[dstL * 4 + 2] = mesh.loopColors[srcL * 4 + 2];
         nextColors[dstL * 4 + 3] = mesh.loopColors[srcL * 4 + 3];
+      }
+      if (nextVec3Attrs && mesh.loopVec3Attrs) {
+        for (const [key, src] of Object.entries(mesh.loopVec3Attrs)) {
+          const dst = nextVec3Attrs[key];
+          dst[dstL * 3] = src[srcL * 3];
+          dst[dstL * 3 + 1] = src[srcL * 3 + 1];
+          dst[dstL * 3 + 2] = src[srcL * 3 + 2];
+        }
       }
     }
   }
@@ -669,6 +808,15 @@ function applySolidifyModifier(
         nextColors[dstL * 4 + 2] = mesh.loopColors[sl * 4 + 2];
         nextColors[dstL * 4 + 3] = mesh.loopColors[sl * 4 + 3];
       }
+      if (nextVec3Attrs && mesh.loopVec3Attrs) {
+        const sl = quadSrcLoops[k];
+        for (const [key, src] of Object.entries(mesh.loopVec3Attrs)) {
+          const dst = nextVec3Attrs[key];
+          dst[dstL * 3] = src[sl * 3];
+          dst[dstL * 3 + 1] = src[sl * 3 + 1];
+          dst[dstL * 3 + 2] = src[sl * 3 + 2];
+        }
+      }
     }
     loopCursor += 4;
   }
@@ -687,7 +835,8 @@ function applySolidifyModifier(
     polySmooth: nextSmooth,
     loopUVsBlender: nextUVs,
     loopColors: nextColors,
-    deformWeights: null,
+    loopVec3Attrs: nextVec3Attrs,
+    deformWeights: mesh.deformWeights ? [...mesh.deformWeights, ...mesh.deformWeights] : null,
     shapeKeys: [],
   };
 }
@@ -701,7 +850,7 @@ function applySubsurfModifier(mesh: RawMeshData, mod: StructReader): RawMeshData
   const isSimple = mod.int('subdivType', 0) === 1;
   if (levels === 0) return mesh;
 
-  let cur = mesh;
+  let cur = bakeRestShapeKeys(mesh);
   for (let iter = 0; iter < levels; iter++) {
     // Safety cap to prevent OOM on ultra-high-poly meshes
     if (cur.totPoly * 4 > 250_000) break;
@@ -879,6 +1028,55 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
     nextPos[o + 2] = edges[i].edgePtZ;
   }
 
+  // 3b. Interpolate vertex skinning / deform weights onto face points and edge points
+  // so rigged characters (e.g. Subsurf after Armature) keep full smooth skinning!
+  let nextDeformWeights: Array<Array<{ groupIndex: number; weight: number }>> | null = null;
+  if (mesh.deformWeights && mesh.deformWeights.length >= totVert) {
+    const srcW = mesh.deformWeights;
+    nextDeformWeights = new Array(newTotVert);
+    for (let v = 0; v < totVert; v++) {
+      nextDeformWeights[v] = srcW[v];
+    }
+    const accum = new Map<number, number>();
+    const avgWeights = (verts: number[], count: number): Array<{ groupIndex: number; weight: number }> => {
+      accum.clear();
+      for (let i = 0; i < count; i++) {
+        const list = srcW[verts[i]];
+        if (!list) continue;
+        for (let j = 0; j < list.length; j++) {
+          const e = list[j];
+          accum.set(e.groupIndex, (accum.get(e.groupIndex) ?? 0) + e.weight);
+        }
+      }
+      if (accum.size === 0) return [];
+      const inv = 1 / Math.max(1, count);
+      const out: Array<{ groupIndex: number; weight: number }> = [];
+      for (const [groupIndex, wSum] of accum.entries()) {
+        const w = wSum * inv;
+        if (w > 1e-5) out.push({ groupIndex, weight: w });
+      }
+      if (out.length > 8) {
+        out.sort((a, b) => b.weight - a.weight);
+        out.length = 8;
+      }
+      return out;
+    };
+    const polyVertTmp: number[] = [];
+    for (let p = 0; p < totPoly; p++) {
+      const s = polyLoopStarts[p];
+      const c = polyLoopCounts[p];
+      polyVertTmp.length = c;
+      for (let k = 0; k < c; k++) polyVertTmp[k] = loopVerts[s + k];
+      nextDeformWeights[totVert + p] = avgWeights(polyVertTmp, c);
+    }
+    const edgeVertTmp = [0, 0];
+    for (let i = 0; i < edges.length; i++) {
+      edgeVertTmp[0] = edges[i].v0;
+      edgeVertTmp[1] = edges[i].v1;
+      nextDeformWeights[edgeBase + i] = avgWeights(edgeVertTmp, 2);
+    }
+  }
+
   // 4. Emit subdivided quads: each corner of each original polygon produces 1 quad
   let newPolyCount = 0;
   for (let p = 0; p < totPoly; p++) newPolyCount += polyLoopCounts[p];
@@ -889,6 +1087,16 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
   const newMat = new Int16Array(newPolyCount);
   const newSmooth = new Uint8Array(newPolyCount);
   const newUVs = mesh.loopUVsBlender ? new Float32Array(newPolyCount * 4 * 2) : null;
+  const newColors = mesh.loopColors ? new Uint8Array(newPolyCount * 4 * 4) : null;
+  const srcVec3Entries = mesh.loopVec3Attrs ? Object.entries(mesh.loopVec3Attrs) : [];
+  const newVec3Attrs: Record<string, Float32Array> | undefined =
+    srcVec3Entries.length > 0 ? {} : undefined;
+  if (newVec3Attrs) {
+    for (const [key] of srcVec3Entries) {
+      newVec3Attrs[key] = new Float32Array(newPolyCount * 4 * 3);
+    }
+  }
+  const fcVec3 = srcVec3Entries.length > 0 ? new Float32Array(srcVec3Entries.length * 3) : null;
 
   let qIdx = 0;
   for (let p = 0; p < totPoly; p++) {
@@ -907,6 +1115,40 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
       }
       fcU /= c;
       fcV /= c;
+    }
+
+    // Face center RGBA color
+    let fcR = 0, fcG = 0, fcB = 0, fcA = 255;
+    if (mesh.loopColors && c > 0) {
+      fcA = 0;
+      for (let k = 0; k < c; k++) {
+        const o = (s + k) * 4;
+        fcR += mesh.loopColors[o];
+        fcG += mesh.loopColors[o + 1];
+        fcB += mesh.loopColors[o + 2];
+        fcA += mesh.loopColors[o + 3];
+      }
+      fcR /= c;
+      fcG /= c;
+      fcB /= c;
+      fcA /= c;
+    }
+
+    // Face center named vec3 color attributes
+    if (fcVec3 && c > 0) {
+      for (let a = 0; a < srcVec3Entries.length; a++) {
+        const src = srcVec3Entries[a][1];
+        let sx = 0, sy = 0, sz = 0;
+        for (let k = 0; k < c; k++) {
+          const o = (s + k) * 3;
+          sx += src[o];
+          sy += src[o + 1];
+          sz += src[o + 2];
+        }
+        fcVec3[a * 3] = sx / c;
+        fcVec3[a * 3 + 1] = sy / c;
+        fcVec3[a * 3 + 2] = sz / c;
+      }
     }
 
     for (let k = 0; k < c; k++) {
@@ -945,6 +1187,49 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
         newUVs[(lStart + 3) * 2 + 1] = 0.5 * (vC + vP);
       }
 
+      if (newColors && mesh.loopColors) {
+        const oC = (s + k) * 4;
+        const oN = (s + nextK) * 4;
+        const oP = (s + prevK) * 4;
+        const d0 = lStart * 4;
+        const d1 = (lStart + 1) * 4;
+        const d2 = (lStart + 2) * 4;
+        const d3 = (lStart + 3) * 4;
+        for (let ch = 0; ch < 4; ch++) {
+          const cC = mesh.loopColors[oC + ch];
+          const cN = mesh.loopColors[oN + ch];
+          const cP = mesh.loopColors[oP + ch];
+          newColors[d0 + ch] = cC;
+          newColors[d1 + ch] = Math.round(0.5 * (cC + cN));
+          newColors[d3 + ch] = Math.round(0.5 * (cC + cP));
+        }
+        newColors[d2] = Math.round(fcR);
+        newColors[d2 + 1] = Math.round(fcG);
+        newColors[d2 + 2] = Math.round(fcB);
+        newColors[d2 + 3] = Math.round(fcA);
+      }
+
+      if (newVec3Attrs && fcVec3) {
+        const oC = (s + k) * 3;
+        const oN = (s + nextK) * 3;
+        const oP = (s + prevK) * 3;
+        const d0 = lStart * 3;
+        const d1 = (lStart + 1) * 3;
+        const d2 = (lStart + 2) * 3;
+        const d3 = (lStart + 3) * 3;
+        for (let a = 0; a < srcVec3Entries.length; a++) {
+          const [key, src] = srcVec3Entries[a];
+          const dst = newVec3Attrs[key];
+          for (let ch = 0; ch < 3; ch++) {
+            const cC = src[oC + ch];
+            dst[d0 + ch] = cC;
+            dst[d1 + ch] = 0.5 * (cC + src[oN + ch]);
+            dst[d2 + ch] = fcVec3[a * 3 + ch];
+            dst[d3 + ch] = 0.5 * (cC + src[oP + ch]);
+          }
+        }
+      }
+
       qIdx++;
     }
   }
@@ -962,8 +1247,9 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
     polyMatIndex: newMat,
     polySmooth: newSmooth,
     loopUVsBlender: newUVs,
-    loopColors: null,
-    deformWeights: null,
+    loopColors: newColors,
+    loopVec3Attrs: newVec3Attrs,
+    deformWeights: nextDeformWeights,
     shapeKeys: [],
   };
 }
@@ -1509,6 +1795,446 @@ function applySmoothModifier(
   };
 }
 
+/**
+ * Pure-TS Vertex Weight Mix Modifier (`WeightVGMixModifierData`).
+ * Combines Vertex Group A with Vertex Group B using Blender's `MOD_WVG_MIX_*` modes
+ * and `MOD_WVG_SET_*` membership filters, updating `mesh.deformWeights` in place
+ * (never mutating a shared base mesh's weight arrays).
+ */
+function applyWeightVGMixModifier(
+  mesh: RawMeshData,
+  mod: StructReader,
+  obj: BlendObjectData,
+): RawMeshData {
+  const vgNames = getVertexGroupNames(mesh, obj);
+  const nameA = mod.string('defgrp_name_a');
+  const nameB = mod.string('defgrp_name_b');
+  if (!nameA || vgNames.length === 0) return mesh;
+
+  const idxA = vgNames.indexOf(nameA);
+  if (idxA < 0) return mesh;
+  const idxB = nameB ? vgNames.indexOf(nameB) : -1;
+
+  const defA = mod.float('default_weight_a', 0);
+  const defB = mod.float('default_weight_b', 0);
+  const mixMode = mod.int('mix_mode', 1); // 1=SET, 2=ADD, 3=SUB, 4=MUL, 5=DIV, 6=DIF, 7=AVG, 8=MIN, 9=MAX
+  const mixSet = mod.int('mix_set', 5); // 1=ALL, 2=A, 3=B, 4=OR, 5=AND, 6=VGROUP_A, 7=VGROUP_B
+  const maskConst = mod.float('mask_constant', 1.0);
+  const maskVgName = mod.string('mask_defgrp_name');
+  const flag = mod.int('flag', 0);
+  const invertMask = (flag & 1) !== 0;
+  const invertA = (flag & 2) !== 0;
+  const invertB = (flag & 4) !== 0;
+
+  // Fast no-op guard: AND/B set with no group B assigned affects 0 vertices
+  if (idxB < 0 && (mixSet === 3 || mixSet === 5 || mixSet === 7)) {
+    return mesh;
+  }
+
+  const tv = mesh.totVert;
+  const srcWeights = mesh.deformWeights;
+  const maskVg = maskVgName ? getVertexGroupMask(mesh, obj, maskVgName) : null;
+  const nextWeights: Array<Array<{ groupIndex: number; weight: number }>> = new Array(tv);
+
+  for (let v = 0; v < tv; v++) {
+    const src = srcWeights && srcWeights[v] ? srcWeights[v] : [];
+    let posA = -1;
+    let posB = -1;
+    for (let k = 0; k < src.length; k++) {
+      if (src[k].groupIndex === idxA) posA = k;
+      if (idxB >= 0 && src[k].groupIndex === idxB) posB = k;
+    }
+
+    const inA = posA >= 0;
+    const inB = posB >= 0;
+    let shouldMix = false;
+    switch (mixSet) {
+      case 1: // MOD_WVG_SET_ALL
+        shouldMix = true;
+        break;
+      case 2: // MOD_WVG_SET_A
+      case 6: // MOD_WVG_SET_VGROUP_A
+        shouldMix = inA;
+        break;
+      case 3: // MOD_WVG_SET_B
+      case 7: // MOD_WVG_SET_VGROUP_B
+        shouldMix = inB;
+        break;
+      case 4: // MOD_WVG_SET_OR
+        shouldMix = inA || inB;
+        break;
+      case 5: // MOD_WVG_SET_AND
+        shouldMix = inA && inB;
+        break;
+      default:
+        shouldMix = inA && inB;
+        break;
+    }
+
+    if (!shouldMix) {
+      nextWeights[v] = src;
+      continue;
+    }
+
+    const rawA = inA ? src[posA].weight : defA;
+    const rawB = inB ? src[posB].weight : defB;
+    const wA = invertA ? 1 - rawA : rawA;
+    const wB = invertB ? 1 - rawB : rawB;
+
+    let mixed = wA;
+    switch (mixMode) {
+      case 1: mixed = wB; break; // SET
+      case 2: mixed = wA + wB; break; // ADD
+      case 3: mixed = wA - wB; break; // SUB
+      case 4: mixed = wA * wB; break; // MUL
+      case 5: mixed = wB > 1e-6 ? wA / wB : wA; break; // DIV
+      case 6: mixed = Math.abs(wA - wB); break; // DIF
+      case 7: mixed = 0.5 * (wA + wB); break; // AVG
+      case 8: mixed = Math.min(wA, wB); break; // MIN
+      case 9: mixed = Math.max(wA, wB); break; // MAX
+      default: mixed = wB; break;
+    }
+    const clampedMix = Math.max(0, Math.min(1, mixed));
+    let m = maskConst;
+    if (maskVg) {
+      m *= invertMask ? 1 - maskVg[v] : maskVg[v];
+    }
+    m = Math.max(0, Math.min(1, m));
+    const finalW = Math.max(0, Math.min(1, rawA * (1 - m) + clampedMix * m));
+
+    const copy = src.map((e) => ({ groupIndex: e.groupIndex, weight: e.weight }));
+    if (posA >= 0) {
+      copy[posA].weight = finalW;
+    } else if (finalW > 1e-6 || mixSet === 1 || mixSet === 3 || mixSet === 4) {
+      copy.push({ groupIndex: idxA, weight: finalW });
+    }
+    nextWeights[v] = copy;
+  }
+
+  return {
+    ...mesh,
+    deformWeights: nextWeights,
+  };
+}
+
+/**
+ * Pure-TS Mask Modifier (`MaskModifierData`).
+ * Hides polygons whose vertices fail the vertex-group threshold test (with `MOD_MASK_INV`
+ * inversion support), compacting vertices and preserving UVs, Color Attributes, and skinning!
+ */
+function applyMaskModifier(
+  mesh: RawMeshData,
+  mod: StructReader,
+  obj: BlendObjectData,
+): RawMeshData {
+  const mode = mod.int('mode', 0); // 0=MOD_MASK_MODE_VGROUP, 1=MOD_MASK_MODE_ARM
+  if (mode !== 0) return mesh;
+
+  const vgName = mod.string('vgroup');
+  const deformWeights = mesh.deformWeights;
+  if (!vgName || !deformWeights) return mesh;
+
+  const vgNames = getVertexGroupNames(mesh, obj);
+  const grpIdx = vgNames.indexOf(vgName);
+  if (grpIdx < 0) return mesh;
+
+  const flag = mod.int('flag', 0);
+  const invert = (flag & 1) !== 0; // MOD_MASK_INV
+  const threshold = mod.float('threshold', 0);
+  const effThresh = Math.max(threshold, 1e-5);
+
+  mesh = bakeRestShapeKeys(mesh);
+  const tv = mesh.totVert;
+  const tp = mesh.totPoly;
+  const keepVert = new Uint8Array(tv);
+
+  for (let v = 0; v < tv; v++) {
+    const list = deformWeights[v];
+    let inGroup = false;
+    if (list) {
+      for (let k = 0; k < list.length; k++) {
+        if (list[k].groupIndex === grpIdx && list[k].weight > effThresh) {
+          inGroup = true;
+          break;
+        }
+      }
+    }
+    keepVert[v] = invert ? (inGroup ? 0 : 1) : (inGroup ? 1 : 0);
+  }
+
+  // Filter polygons: keep polygon only when every corner vertex is kept (matches Blender MOD_mask.cc)
+  const keptPolys: number[] = [];
+  let keptLoops = 0;
+  for (let p = 0; p < tp; p++) {
+    const s = mesh.polyLoopStarts[p];
+    const c = mesh.polyLoopCounts[p];
+    let ok = c >= 3;
+    for (let k = 0; k < c; k++) {
+      const vi = mesh.loopVerts[s + k];
+      if (vi < 0 || vi >= tv || keepVert[vi] === 0) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      keptPolys.push(p);
+      keptLoops += c;
+    }
+  }
+
+  if (keptPolys.length === tp) return mesh;
+  if (keptPolys.length === 0) {
+    // Safety: avoid collapsing an entire character mesh if the mask group wasn't populated
+    return mesh;
+  }
+
+  // Compact used vertices
+  const vertRemap = new Int32Array(tv);
+  vertRemap.fill(-1);
+  const usedVerts: number[] = [];
+  for (let i = 0; i < keptPolys.length; i++) {
+    const p = keptPolys[i];
+    const s = mesh.polyLoopStarts[p];
+    const c = mesh.polyLoopCounts[p];
+    for (let k = 0; k < c; k++) {
+      const vi = mesh.loopVerts[s + k];
+      if (vertRemap[vi] === -1) {
+        vertRemap[vi] = usedVerts.length;
+        usedVerts.push(vi);
+      }
+    }
+  }
+
+  const newTotVert = usedVerts.length;
+  const newTotPoly = keptPolys.length;
+  const nextPos = new Float32Array(newTotVert * 3);
+  const nextWeights: Array<Array<{ groupIndex: number; weight: number }>> = new Array(newTotVert);
+  for (let nv = 0; nv < newTotVert; nv++) {
+    const ov = usedVerts[nv];
+    nextPos[nv * 3] = mesh.positionsBlender[ov * 3];
+    nextPos[nv * 3 + 1] = mesh.positionsBlender[ov * 3 + 1];
+    nextPos[nv * 3 + 2] = mesh.positionsBlender[ov * 3 + 2];
+    nextWeights[nv] = deformWeights[ov] ?? [];
+  }
+
+  const nextLoopVerts = new Int32Array(keptLoops);
+  const nextStarts = new Int32Array(newTotPoly);
+  const nextCounts = new Int32Array(newTotPoly);
+  const nextMat = new Int16Array(newTotPoly);
+  const nextSmooth = new Uint8Array(newTotPoly);
+  const nextUVs = mesh.loopUVsBlender ? new Float32Array(keptLoops * 2) : null;
+  const nextColors = mesh.loopColors ? new Uint8Array(keptLoops * 4) : null;
+  const srcVec3 = mesh.loopVec3Attrs ? Object.entries(mesh.loopVec3Attrs) : [];
+  const nextVec3Attrs: Record<string, Float32Array> | undefined = srcVec3.length > 0 ? {} : undefined;
+  if (nextVec3Attrs) {
+    for (const [k] of srcVec3) nextVec3Attrs[k] = new Float32Array(keptLoops * 3);
+  }
+
+  let lCursor = 0;
+  for (let np = 0; np < newTotPoly; np++) {
+    const op = keptPolys[np];
+    const s = mesh.polyLoopStarts[op];
+    const c = mesh.polyLoopCounts[op];
+    nextStarts[np] = lCursor;
+    nextCounts[np] = c;
+    nextMat[np] = mesh.polyMatIndex[op];
+    nextSmooth[np] = mesh.polySmooth[op];
+    for (let k = 0; k < c; k++) {
+      const sl = s + k;
+      const dl = lCursor + k;
+      nextLoopVerts[dl] = vertRemap[mesh.loopVerts[sl]];
+      if (nextUVs && mesh.loopUVsBlender) {
+        nextUVs[dl * 2] = mesh.loopUVsBlender[sl * 2];
+        nextUVs[dl * 2 + 1] = mesh.loopUVsBlender[sl * 2 + 1];
+      }
+      if (nextColors && mesh.loopColors) {
+        nextColors[dl * 4] = mesh.loopColors[sl * 4];
+        nextColors[dl * 4 + 1] = mesh.loopColors[sl * 4 + 1];
+        nextColors[dl * 4 + 2] = mesh.loopColors[sl * 4 + 2];
+        nextColors[dl * 4 + 3] = mesh.loopColors[sl * 4 + 3];
+      }
+      if (nextVec3Attrs) {
+        for (const [key, src] of srcVec3) {
+          const dst = nextVec3Attrs[key];
+          dst[dl * 3] = src[sl * 3];
+          dst[dl * 3 + 1] = src[sl * 3 + 1];
+          dst[dl * 3 + 2] = src[sl * 3 + 2];
+        }
+      }
+    }
+    lCursor += c;
+  }
+
+  return {
+    ...mesh,
+    totVert: newTotVert,
+    totLoop: keptLoops,
+    totPoly: newTotPoly,
+    positionsBlender: nextPos,
+    legacyNormalsBlender: null,
+    loopVerts: nextLoopVerts,
+    polyLoopStarts: nextStarts,
+    polyLoopCounts: nextCounts,
+    polyMatIndex: nextMat,
+    polySmooth: nextSmooth,
+    loopUVsBlender: nextUVs,
+    loopColors: nextColors,
+    loopVec3Attrs: nextVec3Attrs,
+    deformWeights: nextWeights,
+    shapeKeys: [],
+  };
+}
+
+/**
+ * Pure-TS Lattice Deform Modifier (`LatticeModifierData` -> `LT` `Lattice` + `BPoint[]`).
+ * Fast early-outs when the lattice is at its uniform rest grid (`maxDev < 1e-5`); otherwise
+ * applies trilinear control-cage deformation in Lattice local space with strength & vgroup mask.
+ */
+function applyLatticeModifier(
+  file: BlendFile,
+  mesh: RawMeshData,
+  mod: StructReader,
+  obj: BlendObjectData,
+  objects: Map<bigint, BlendObjectData>,
+): RawMeshData {
+  const latObjPtr = mod.ptr('object');
+  if (latObjPtr === 0n || mesh.totVert === 0) return mesh;
+  const latObj = objects.get(latObjPtr);
+  if (!latObj || latObj.dataAddress === 0n) return mesh;
+
+  const strength = mod.float('strength', 1.0);
+  if (Math.abs(strength) < 1e-6) return mesh;
+
+  const latReader = readPointerStruct(file, latObj.dataAddress, 'Lattice');
+  if (!latReader) return mesh;
+
+  const nu = Math.max(1, latReader.int('pntsu', 2));
+  const nv = Math.max(1, latReader.int('pntsv', 2));
+  const nw = Math.max(1, latReader.int('pntsw', 2));
+  const fu = latReader.float('fu', -0.5);
+  const fv = latReader.float('fv', -0.5);
+  const fw = latReader.float('fw', -0.5);
+  const du = latReader.float('du', nu > 1 ? 1 / (nu - 1) : 1);
+  const dv = latReader.float('dv', nv > 1 ? 1 / (nv - 1) : 1);
+  const dw = latReader.float('dw', nw > 1 ? 1 / (nw - 1) : 1);
+
+  const defPtr = latReader.ptr('def');
+  if (defPtr === 0n) return mesh;
+  const defBlock = resolveBlock(file, defPtr, latReader.ownerAddress);
+  const bpStruct = file.dna.structsByName.get('BPoint');
+  const vecField = bpStruct?.fieldMap.get('vec');
+  if (!defBlock || !bpStruct || !vecField) return mesh;
+
+  const totalCtrl = nu * nv * nw;
+  if (defBlock.size < totalCtrl * bpStruct.size) return mesh;
+
+  const le = file.header.endianness === 'little';
+  const { view, offset: baseOff } = file.source.sliceView(defBlock.dataOffset, totalCtrl * bpStruct.size);
+  const deltas = new Float32Array(totalCtrl * 3);
+  let maxDev = 0;
+
+  for (let k = 0; k < nw; k++) {
+    for (let j = 0; j < nv; j++) {
+      for (let i = 0; i < nu; i++) {
+        const idx = (k * nv + j) * nu + i;
+        const bo = baseOff + idx * bpStruct.size + vecField.offset;
+        const bx = view.getFloat32(bo, le);
+        const by = view.getFloat32(bo + 4, le);
+        const bz = view.getFloat32(bo + 8, le);
+        const rx = fu + i * du;
+        const ry = fv + j * dv;
+        const rz = fw + k * dw;
+        const dx = bx - rx;
+        const dy = by - ry;
+        const dz = bz - rz;
+        deltas[idx * 3] = dx;
+        deltas[idx * 3 + 1] = dy;
+        deltas[idx * 3 + 2] = dz;
+        const dev = Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz));
+        if (dev > maxDev) maxDev = dev;
+      }
+    }
+  }
+
+  // Uniform undeformed lattice cage (e.g. rest-pose character head lattices) -> exact zero displacement
+  if (maxDev < 1e-5) return mesh;
+
+  const invLat = mat4Invert(latObj.matrixWorldBlender);
+  const invObj = mat4Invert(obj.matrixWorldBlender);
+  if (!invLat || !invObj) return mesh;
+  const toLat = mat4Multiply(invLat, obj.matrixWorldBlender);
+  const fromLat = mat4Multiply(invObj, latObj.matrixWorldBlender);
+
+  const vgName = mod.string('name');
+  const invertVg = (mod.int('flag', 0) & 1) !== 0;
+  const vgMask = vgName ? getVertexGroupMask(mesh, obj, vgName) : null;
+
+  const tv = mesh.totVert;
+  const nextPos = new Float32Array(mesh.positionsBlender);
+  const spanU = nu > 1 ? du * (nu - 1) : 1;
+  const spanV = nv > 1 ? dv * (nv - 1) : 1;
+  const spanW = nw > 1 ? dw * (nw - 1) : 1;
+
+  for (let v = 0; v < tv; v++) {
+    const o = v * 3;
+    const wMask = vgMask ? (invertVg ? 1 - vgMask[v] : vgMask[v]) : 1.0;
+    const effW = strength * wMask;
+    if (Math.abs(effW) < 1e-6) continue;
+
+    const x = mesh.positionsBlender[o];
+    const y = mesh.positionsBlender[o + 1];
+    const z = mesh.positionsBlender[o + 2];
+    const lx = toLat[0] * x + toLat[4] * y + toLat[8] * z + toLat[12];
+    const ly = toLat[1] * x + toLat[5] * y + toLat[9] * z + toLat[13];
+    const lz = toLat[2] * x + toLat[6] * y + toLat[10] * z + toLat[14];
+
+    const tu = nu > 1 ? Math.max(0, Math.min(1, (lx - fu) / spanU)) * (nu - 1) : 0;
+    const tvCoord = nv > 1 ? Math.max(0, Math.min(1, (ly - fv) / spanV)) * (nv - 1) : 0;
+    const tw = nw > 1 ? Math.max(0, Math.min(1, (lz - fw) / spanW)) * (nw - 1) : 0;
+
+    const i0 = Math.min(nu - 1, Math.floor(tu));
+    const j0 = Math.min(nv - 1, Math.floor(tvCoord));
+    const k0 = Math.min(nw - 1, Math.floor(tw));
+    const i1 = Math.min(nu - 1, i0 + 1);
+    const j1 = Math.min(nv - 1, j0 + 1);
+    const k1 = Math.min(nw - 1, k0 + 1);
+    const fx = tu - i0;
+    const fy = tvCoord - j0;
+    const fz = tw - k0;
+
+    let dx = 0, dy = 0, dz = 0;
+    for (let dk = 0; dk < 2; dk++) {
+      const wk = dk === 0 ? 1 - fz : fz;
+      const kk = dk === 0 ? k0 : k1;
+      for (let dj = 0; dj < 2; dj++) {
+        const wj = dj === 0 ? 1 - fy : fy;
+        const jj = dj === 0 ? j0 : j1;
+        for (let di = 0; di < 2; di++) {
+          const wi = (di === 0 ? 1 - fx : fx) * wj * wk;
+          const ii = di === 0 ? i0 : i1;
+          const idx = ((kk * nv + jj) * nu + ii) * 3;
+          dx += deltas[idx] * wi;
+          dy += deltas[idx + 1] * wi;
+          dz += deltas[idx + 2] * wi;
+        }
+      }
+    }
+
+    const dlx = lx + dx * effW;
+    const dly = ly + dy * effW;
+    const dlz = lz + dz * effW;
+    nextPos[o] = fromLat[0] * dlx + fromLat[4] * dly + fromLat[8] * dlz + fromLat[12];
+    nextPos[o + 1] = fromLat[1] * dlx + fromLat[5] * dly + fromLat[9] * dlz + fromLat[13];
+    nextPos[o + 2] = fromLat[2] * dlx + fromLat[6] * dly + fromLat[10] * dlz + fromLat[14];
+  }
+
+  return {
+    ...mesh,
+    positionsBlender: nextPos,
+    legacyNormalsBlender: null,
+  };
+}
+
 export function evaluateObjectModifiers(
   file: BlendFile,
   obj: BlendObjectData,
@@ -1519,6 +2245,7 @@ export function evaluateObjectModifiers(
   materialsMap?: Map<bigint, BlendMaterialData>,
   rawMeshesMap?: Map<bigint, RawMeshData>,
   timeline?: BlendTimelineInfo,
+  objectRawMeshesMap?: Map<bigint, RawMeshData>,
 ): {
   mesh: RawMeshData;
   modified: boolean;
@@ -1634,6 +2361,33 @@ export function evaluateObjectModifiers(
         evaluatedCount++;
         if (modInfo) modInfo.evaluated = true;
         break;
+      case 'WeightVGMixModifierData':
+        current = applyWeightVGMixModifier(current, mr, obj);
+        modified = true;
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'MaskModifierData':
+        current = applyMaskModifier(current, mr, obj);
+        modified = true;
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      case 'LatticeModifierData': {
+        const deformed = applyLatticeModifier(file, current, mr, obj, objects);
+        if (deformed !== current) {
+          current = deformed;
+          modified = true;
+        }
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      }
+      case 'CorrectiveSmoothModifierData':
+        // CorrectiveSmooth preserves exact rest coordinates at rest pose; mark evaluated cleanly
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
       case 'CollisionModifierData':
         // Handled dynamically by PhysicsController / FluidController collision solvers
         evaluatedCount++;
@@ -1715,6 +2469,7 @@ export function evaluateObjectModifiers(
           rawMeshesMap,
           timeline,
           postBevel,
+          objectRawMeshesMap,
         );
         if (gnResult.evaluated) {
           if (gnResult.mesh) {

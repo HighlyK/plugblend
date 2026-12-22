@@ -1,4 +1,4 @@
-import { readBlockStruct, readPointerStruct, type StructReader } from './sdna.js';
+import { readBlockStruct, readPointerStruct, resolveBlock, type StructReader } from './sdna.js';
 import type {
   BlendConstraintIR,
   BlendConstraintType,
@@ -55,7 +55,7 @@ function parseConstraintList(
     const influence = Math.max(0, Math.min(1, con.float('enforce', 1.0)));
 
     const dataAddr = con.ptr('data');
-    const dataBlock = dataAddr !== 0n ? file.blockByAddress.get(dataAddr) : undefined;
+    const dataBlock = dataAddr !== 0n ? resolveBlock(file, dataAddr, con.ownerAddress) : undefined;
     const dataReader = dataBlock ? readBlockStruct(file, dataBlock) : null;
 
     const targetAddr = dataReader?.ptr('tar') ?? 0n;

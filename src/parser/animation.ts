@@ -831,5 +831,191 @@ export function extractAnimations(
     });
   }
 
+  // 3. Standalone / Library Armature `bAction` blocks (`AC`) not directly bound to `Object.adt.action`
+  //    (e.g. Blender Studio Rain's 19 facial expression / Action-Constraint pose actions).
+  //    Marked `isLibraryAction: true` so they appear in clip pickers without auto-playing over rest pose!
+  const emittedActionAddrs = new Set<bigint>(clips.map((c) => c.actionAddress));
+  const armatureObjects: Array<{ obj: BlendObjectData; armature: BlendArmatureData; boneByName: Map<string, BlendArmatureData['bones'][number]> }> = [];
+  for (const obj of objects.values()) {
+    if (obj.type !== 'ARMATURE') continue;
+    const arm = armatures.get(obj.dataAddress);
+    if (!arm || arm.bones.length === 0) continue;
+    armatureObjects.push({
+      obj,
+      armature: arm,
+      boneByName: new Map(arm.bones.map((b) => [b.name, b])),
+    });
+  }
+
+  if (armatureObjects.length > 0) {
+    for (const acBlk of file.blocksByCode.get('AC') ?? []) {
+      if (emittedActionAddrs.has(acBlk.oldAddress)) continue;
+      const actReader = readBlockStruct(file, acBlk);
+      if (!actReader) continue;
+      const { format, fcurves } = extractActionFCurves(file, actReader, null);
+      if (fcurves.length === 0) continue;
+
+      const boneCurves = new Map<
+        string,
+        {
+          loc: Array<ParsedFCurve | undefined>;
+          eul: Array<ParsedFCurve | undefined>;
+          quat: Array<ParsedFCurve | undefined>;
+          scale: Array<ParsedFCurve | undefined>;
+        }
+      >();
+      for (const fc of fcurves) {
+        const bp = parsePoseBonePath(fc.rnaPath);
+        if (!bp) continue;
+        let entry = boneCurves.get(bp.boneName);
+        if (!entry) {
+          entry = { loc: [], eul: [], quat: [], scale: [] };
+          boneCurves.set(bp.boneName, entry);
+        }
+        if (bp.prop === 'location' && fc.arrayIndex < 3) entry.loc[fc.arrayIndex] = fc;
+        else if (bp.prop === 'rotation_euler' && fc.arrayIndex < 3) entry.eul[fc.arrayIndex] = fc;
+        else if (bp.prop === 'rotation_quaternion' && fc.arrayIndex < 4) entry.quat[fc.arrayIndex] = fc;
+        else if (bp.prop === 'scale' && fc.arrayIndex < 3) entry.scale[fc.arrayIndex] = fc;
+      }
+      if (boneCurves.size === 0) continue;
+
+      // Pick the armature with the most matching bone names
+      let bestArm = armatureObjects[0];
+      let bestMatches = 0;
+      for (const cand of armatureObjects) {
+        let m = 0;
+        for (const bn of boneCurves.keys()) {
+          if (cand.boneByName.has(bn)) m++;
+        }
+        if (m > bestMatches) {
+          bestMatches = m;
+          bestArm = cand;
+        }
+      }
+      if (bestMatches === 0) continue;
+
+      const channels: BlendKeyframeChannel[] = [];
+      for (const [boneName, bc] of boneCurves.entries()) {
+        const bone = bestArm.boneByName.get(boneName);
+        if (!bone) continue;
+        const poseCh = bestArm.obj.poseChannels.get(boneName);
+        const allBoneCurves = [...bc.loc, ...bc.eul, ...bc.quat, ...bc.scale].filter(
+          (c): c is ParsedFCurve => Boolean(c),
+        );
+        if (allBoneCurves.length === 0) continue;
+        const frames = buildSampleFrames(allBoneCurves, 120);
+        const startF = frames[0] ?? 0;
+        const times = new Float32Array(frames.length);
+        const tVals = new Float32Array(frames.length * 3);
+        const rVals = new Float32Array(frames.length * 4);
+        const sVals = new Float32Array(frames.length * 3);
+
+        const hasLoc = bc.loc.some(Boolean);
+        const hasRot = bc.quat.some(Boolean) || bc.eul.some(Boolean);
+        const hasScl = bc.scale.some(Boolean);
+        const useQuat = bc.quat.some(Boolean);
+        const bRotMode = poseCh?.rotMode ?? 0;
+
+        for (let i = 0; i < frames.length; i++) {
+          const f = frames[i];
+          times[i] = Math.max(0, (f - startF) / fps);
+          const lx = bc.loc[0] ? evaluateFCurveAtFrame(bc.loc[0], f) : poseCh?.loc[0] ?? 0;
+          const ly = bc.loc[1] ? evaluateFCurveAtFrame(bc.loc[1], f) : poseCh?.loc[1] ?? 0;
+          const lz = bc.loc[2] ? evaluateFCurveAtFrame(bc.loc[2], f) : poseCh?.loc[2] ?? 0;
+          const sx = bc.scale[0] ? evaluateFCurveAtFrame(bc.scale[0], f) : poseCh?.scale[0] ?? 1;
+          const sy = bc.scale[1] ? evaluateFCurveAtFrame(bc.scale[1], f) : poseCh?.scale[1] ?? 1;
+          const sz = bc.scale[2] ? evaluateFCurveAtFrame(bc.scale[2], f) : poseCh?.scale[2] ?? 1;
+
+          let qPose: Quat;
+          if (useQuat) {
+            const w = bc.quat[0] ? evaluateFCurveAtFrame(bc.quat[0], f) : poseCh?.quat[0] ?? 1;
+            const x = bc.quat[1] ? evaluateFCurveAtFrame(bc.quat[1], f) : poseCh?.quat[1] ?? 0;
+            const y = bc.quat[2] ? evaluateFCurveAtFrame(bc.quat[2], f) : poseCh?.quat[2] ?? 0;
+            const z = bc.quat[3] ? evaluateFCurveAtFrame(bc.quat[3], f) : poseCh?.quat[3] ?? 0;
+            qPose = normalizeQuat([x, y, z, w]);
+          } else if (bc.eul.some(Boolean)) {
+            const rx = bc.eul[0] ? evaluateFCurveAtFrame(bc.eul[0], f) : poseCh?.eul[0] ?? 0;
+            const ry = bc.eul[1] ? evaluateFCurveAtFrame(bc.eul[1], f) : poseCh?.eul[1] ?? 0;
+            const rz = bc.eul[2] ? evaluateFCurveAtFrame(bc.eul[2], f) : poseCh?.eul[2] ?? 0;
+            qPose = eulerToQuat(rx, ry, rz, bRotMode > 0 ? bRotMode : 1);
+          } else {
+            qPose = [0, 0, 0, 1];
+          }
+
+          const poseDeltaB = composeTRS([lx, ly, lz], qPose, [sx, sy, sz]);
+          const animLocalB = mat4Multiply(bone.localMatrixBlender, poseDeltaB);
+          const trs = tryDecomposeTRS(blenderMatrixToGltf(animLocalB));
+          if (trs) {
+            tVals[i * 3] = trs.translation[0];
+            tVals[i * 3 + 1] = trs.translation[1];
+            tVals[i * 3 + 2] = trs.translation[2];
+            rVals[i * 4] = trs.rotation[0];
+            rVals[i * 4 + 1] = trs.rotation[1];
+            rVals[i * 4 + 2] = trs.rotation[2];
+            rVals[i * 4 + 3] = trs.rotation[3];
+            sVals[i * 3] = trs.scale[0];
+            sVals[i * 3 + 1] = trs.scale[1];
+            sVals[i * 3 + 2] = trs.scale[2];
+          }
+        }
+
+        if (hasLoc) {
+          channels.push({
+            targetType: 'bone',
+            targetObjectAddress: bestArm.obj.address,
+            targetName: bestArm.obj.name,
+            boneName,
+            property: 'translation',
+            times,
+            values: tVals,
+            interpolation: 'LINEAR',
+          });
+        }
+        if (hasRot) {
+          channels.push({
+            targetType: 'bone',
+            targetObjectAddress: bestArm.obj.address,
+            targetName: bestArm.obj.name,
+            boneName,
+            property: 'rotation',
+            times,
+            values: rVals,
+            interpolation: 'LINEAR',
+          });
+        }
+        if (hasScl) {
+          channels.push({
+            targetType: 'bone',
+            targetObjectAddress: bestArm.obj.address,
+            targetName: bestArm.obj.name,
+            boneName,
+            property: 'scale',
+            times,
+            values: sVals,
+            interpolation: 'LINEAR',
+          });
+        }
+      }
+
+      if (channels.length > 0) {
+        let duration = 0;
+        for (const ch of channels) {
+          if (ch.times.length > 0 && ch.times[ch.times.length - 1] > duration) {
+            duration = ch.times[ch.times.length - 1];
+          }
+        }
+        clips.push({
+          name: actReader.idName(true) || `Action_${clips.length}`,
+          actionAddress: acBlk.oldAddress,
+          slotHandle: null,
+          format,
+          duration,
+          channels,
+          isLibraryAction: true,
+        });
+      }
+    }
+  }
+
   return clips;
 }

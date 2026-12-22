@@ -143,9 +143,18 @@ export function extractObjects(
     const hidden = !visibleRender || (!visibleViewport && !visibleRender) || hiddenFromCamera;
     const customProperties = extractIdCustomProperties(file, ob);
 
-    const vertexGroupNames = ob
+    let vertexGroupNames = ob
       .listBase('defbase', 'bDeformGroup')
       .map((g) => g.string('name'));
+    // Blender 3.0–5.3 moved vertex group names from `Object.defbase` onto `Mesh.vertex_group_names`
+    if (vertexGroupNames.length === 0 && type === 'MESH' && dataAddress !== 0n) {
+      const meReader = readPointerStruct(file, dataAddress, 'Mesh');
+      if (meReader && meReader.has('vertex_group_names')) {
+        vertexGroupNames = meReader
+          .listBase('vertex_group_names', 'bDeformGroup')
+          .map((g) => g.string('name'));
+      }
+    }
 
     let actionAddress = 0n;
     let actionSlotHandle = 0;

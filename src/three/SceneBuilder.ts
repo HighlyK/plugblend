@@ -570,34 +570,68 @@ export async function buildThreeSceneFromParsed(
   }
 
   // 4. Emit Geometry Nodes & ParticleSystem InstancedMesh batches
-  //    Enforce a strict GLOBAL instanced triangle budget across ALL scatter batches so
-  //    87M+ particle-tree triangles (e.g. Blender 3.3 Splash) stay smooth (~1M tris) at 60 FPS!
-  let totalGeoInstTris = 0;
-  for (const batch of sceneDesc.geoNodesBatches) {
-    const md = meshesById.get(batch.meshId);
-    if (md) totalGeoInstTris += md.triangleCount * batch.count;
-  }
-  const instTriBudget = Math.min(800_000, Math.max(200_000, maxTriangles * 0.35));
-  const globalInstRatio =
-    totalGeoInstTris > instTriBudget
-      ? Math.max(0.006, Math.min(1.0, instTriBudget / totalGeoInstTris))
-      : 1.0;
+  //    Allocate the GPU instanced triangle budget fairly PER BATCH so ultra-dense prototypes
+  //    (e.g. 5,300-tri subsurfed leaf sprigs) simplify cleanly without starving low-poly
+  //    companion scatter batches (e.g. 100-350-tri moss fronds on rocks & bark)!
+  const instTriBudget = Math.min(1_400_000, Math.max(300_000, maxTriangles * 0.5));
 
-  // Split budget reduction cleanly between prototype simplification and deterministic uniform stride
-  const protoRatio =
-    globalInstRatio < 1.0 ? Math.max(0.18, Math.min(lodBias, Math.cbrt(globalInstRatio))) : lodBias;
-  const globalCountKeep =
-    globalInstRatio < 1.0 ? Math.max(0.02, Math.min(1.0, globalInstRatio / Math.max(0.18, protoRatio))) : 1.0;
+  interface PlannedGeoBatch {
+    batch: (typeof sceneDesc.geoNodesBatches)[number];
+    meshData: ParsedMesh;
+    effectiveProtoTris: number;
+    targetProtoRatio: number;
+    postSimpTris: number;
+    weight: number;
+  }
+  const plannedGeo: PlannedGeoBatch[] = [];
+  let totalWeight = 0;
+  let totalPostSimpTris = 0;
 
   for (const batch of sceneDesc.geoNodesBatches) {
     const meshData = meshesById.get(batch.meshId);
     if (!meshData) continue;
+    const rawProtoTris = Math.max(1, meshData.triangleCount);
+    // Simplify oversized prototypes (>1,200 tris) cleanly while preserving leaf blade silhouettes!
+    let targetProtoRatio = lodBias;
+    if (rawProtoTris > 1200 && batch.count > 100) {
+      targetProtoRatio = Math.min(targetProtoRatio, Math.max(0.24, 1100 / rawProtoTris));
+    } else if (rawProtoTris > 450 && batch.count > 400) {
+      targetProtoRatio = Math.min(targetProtoRatio, Math.max(0.32, 300 / rawProtoTris));
+    }
+    const effectiveProtoTris =
+      targetProtoRatio < 0.92 && rawProtoTris >= 220
+        ? Math.max(180, Math.round(rawProtoTris * targetProtoRatio))
+        : rawProtoTris;
+    const postSimpTris = effectiveProtoTris * batch.count;
+    // Sublinear weight so small rock-moss batches keep high density alongside huge tree-canopy batches
+    const weight = Math.sqrt(Math.max(1, postSimpTris));
+    totalWeight += weight;
+    totalPostSimpTris += postSimpTris;
+    plannedGeo.push({
+      batch,
+      meshData,
+      effectiveProtoTris,
+      targetProtoRatio,
+      postSimpTris,
+      weight,
+    });
+  }
+
+  for (const plan of plannedGeo) {
+    const { batch, meshData, effectiveProtoTris, targetProtoRatio, postSimpTris, weight } = plan;
     const builtPrims = geomOpt.getOrBuildMesh(meshData);
 
-    const stride =
-      globalCountKeep < 0.95 && batch.count > 12
-        ? Math.max(1, Math.min(48, Math.round(1 / globalCountKeep)))
-        : 1;
+    let stride = 1;
+    if (totalPostSimpTris > instTriBudget && batch.count > 12) {
+      const fairBudget = Math.max(
+        effectiveProtoTris * 12,
+        (weight / Math.max(1e-6, totalWeight)) * instTriBudget,
+      );
+      if (postSimpTris > fairBudget) {
+        const keepFrac = Math.max(0.04, Math.min(1.0, fairBudget / postSimpTris));
+        stride = Math.max(1, Math.min(24, Math.round(1 / keepFrac)));
+      }
+    }
     const emitCount = Math.max(1, Math.ceil(batch.count / stride));
 
     for (let pi = 0; pi < builtPrims.length; pi++) {
@@ -608,9 +642,9 @@ export async function buildThreeSceneFromParsed(
       // Simplify dense prototype meshes used across massive scatter batches
       const protoTris = getGeometryTriangleCount(bp.geometry);
       const instGeom =
-        protoRatio < 0.9 && protoTris >= 220 && emitCount * protoTris > 35_000
+        targetProtoRatio < 0.92 && protoTris >= 220 && emitCount * protoTris > 35_000
           ? simplifyBufferGeometry(bp.geometry, {
-              targetRatio: Math.max(0.14, protoRatio),
+              targetRatio: Math.max(0.10, targetProtoRatio),
               minTriangles: 180,
               tracker,
             })
@@ -618,7 +652,7 @@ export async function buildThreeSceneFromParsed(
 
       const inst = new THREE.InstancedMesh(instGeom, mat, emitCount);
       inst.name = `${batch.sourceObjectName}_${batch.nodeGroupName}_GeoInst_${pi}`;
-      inst.castShadow = castShadows && totalGeoInstTris < 1_500_000 && emitCount <= 250;
+      inst.castShadow = castShadows && totalPostSimpTris < 1_500_000 && emitCount <= 250;
       inst.receiveShadow = castShadows;
       inst.frustumCulled = true;
       inst.userData.blenderType = 'GEONODES_INSTANCED_MESH';
@@ -639,20 +673,33 @@ export async function buildThreeSceneFromParsed(
 
   // 5. Bind THREE.Skeleton onto SkinnedMeshes
   root.updateMatrixWorld(true);
+  const identityBindMatrix = new THREE.Matrix4();
   for (const node of sceneDesc.nodes) {
     if (!node.skin) continue;
     const obj = objectsByNodeId.get(node.id);
-    const bones = bonesByArmatureNodeId.get(node.skin.armatureNodeId);
-    if (!obj || !bones || bones.length === 0) continue;
+    const allBones = bonesByArmatureNodeId.get(node.skin.armatureNodeId);
+    if (!obj || !allBones || allBones.length === 0) continue;
+
+    // Compact skeleton to only the deform bones referenced by this mesh (keeps 2,000+ bone
+    // CloudRig/Rigify characters well within GPU bone uniform limits!)
+    const skinBones =
+      node.skin.boneIndices && node.skin.boneIndices.length > 0
+        ? node.skin.boneIndices.map((idx) => allBones[idx]).filter((b): b is THREE.Bone => Boolean(b))
+        : allBones;
+    if (skinBones.length === 0) continue;
 
     const boneInverses: THREE.Matrix4[] = [];
-    for (let i = 0; i < bones.length; i++) {
+    for (let i = 0; i < skinBones.length; i++) {
       boneInverses.push(new THREE.Matrix4().fromArray(node.skin.inverseBindMatrices, i * 16));
     }
-    const skeleton = new THREE.Skeleton(bones, boneInverses);
+    const skeleton = new THREE.Skeleton(skinBones, boneInverses);
     const bindSkinned = (m: THREE.Object3D) => {
       if (m instanceof THREE.SkinnedMesh) {
-        m.bind(skeleton);
+        // Pass identity bindMatrix (matching THREE.GLTFLoader) so our precomputed Blender
+        // inverseBindMatrices (inv(jointRestWorld) * meshRestWorld) are preserved verbatim
+        // and AttachedBindMode's bindMatrixInverse cleanly maps world-space skinned vertices
+        // back into mesh-local space before modelMatrix is applied.
+        m.bind(skeleton, identityBindMatrix);
       }
     };
     bindSkinned(obj);
@@ -724,7 +771,11 @@ export async function buildThreeSceneFromParsed(
     }
 
     if (kfTracks.length > 0) {
-      animations.push(new THREE.AnimationClip(clip.name, clip.duration, kfTracks));
+      const threeClip = new THREE.AnimationClip(clip.name, clip.duration, kfTracks);
+      (threeClip as unknown as { userData?: Record<string, unknown> }).userData = {
+        isLibraryAction: Boolean(clip.isLibraryAction),
+      };
+      animations.push(threeClip);
     }
   }
 

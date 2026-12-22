@@ -14,6 +14,8 @@ import type {
   BlendObjectData,
   ColorRampStop,
   GNBaseMeshSnapshot,
+  GNCollectionMemberSnapshot,
+  GNCollectionRefSnapshot,
   GNLinkIR,
   GNNodeIR,
   GNNodeStorageIR,
@@ -25,6 +27,7 @@ import type {
   ParsedGeoNodesProgram,
   RawMeshData,
 } from '../core/types.js';
+import { mat4Multiply } from '../utils/math.js';
 import {
   readCStringFromSource,
   readPointerStruct,
@@ -33,7 +36,7 @@ import {
 } from './sdna.js';
 
 const SOCK_UNAVAIL = 0x8;
-const NODE_MUTED = 0x20;
+const NODE_MUTED = 0x200; // DNA_node_types.h: NODE_MUTED = 1 << 9 (0x20 is NODE_ACTIVE_ID!)
 
 function mapGNSocketType(stype: number): GNSocketType {
   switch (stype) {
@@ -180,6 +183,7 @@ function readSocketIR(
   objectsByAddr: Map<bigint, BlendObjectData>,
   materialsByAddr: Map<bigint, BlendMaterialData>,
   referencedObjectAddrs: Set<bigint>,
+  referencedCollectionAddrs: Set<bigint>,
 ): GNSocketIR {
   const stype = sr.int('type', -1);
   const name = sr.string('name');
@@ -239,6 +243,7 @@ function readSocketIR(
     } else if (dvStructName === 'bNodeSocketValueCollection' || stype === 11) {
       const sv = readPointerStruct(file, dv, 'bNodeSocketValueCollection', treeOwner);
       const ptr = sv?.ptr('value') ?? 0n;
+      if (ptr !== 0n) referencedCollectionAddrs.add(ptr);
       collectionName = ptr !== 0n ? readIdNameAtPtr(file, ptr, treeOwner) : null;
     } else {
       // Fallback: inspect concrete struct type
@@ -260,7 +265,10 @@ function readSocketIR(
       const colVal = readPointerStruct(file, dv, 'bNodeSocketValueCollection', treeOwner);
       if (colVal) {
         const ptr = colVal.ptr('value');
-        if (ptr !== 0n) collectionName = readIdNameAtPtr(file, ptr, treeOwner);
+        if (ptr !== 0n) {
+          referencedCollectionAddrs.add(ptr);
+          collectionName = readIdNameAtPtr(file, ptr, treeOwner);
+        }
       }
     }
   } else if (!isInput && dv !== 0n) {
@@ -340,6 +348,37 @@ function readNodeStorage(
     const oi = readPointerStruct(file, storagePtr, 'NodeGeometryObjectInfo', treeOwner);
     if (oi) {
       storage.transformSpace = oi.int('transform_space', 0);
+      hasAny = true;
+    }
+  } else if (idname === 'GeometryNodeCollectionInfo' && storagePtr !== 0n) {
+    const ci = readPointerStruct(file, storagePtr, 'NodeGeometryCollectionInfo', treeOwner);
+    if (ci) {
+      storage.transformSpace = ci.int('transform_space', 0);
+      hasAny = true;
+    }
+  } else if (idname === 'GeometryNodeDeleteGeometry' && storagePtr !== 0n) {
+    const dg = readPointerStruct(file, storagePtr, 'NodeGeometryDeleteGeometry', treeOwner);
+    if (dg) {
+      storage.deleteDomain = dg.int('domain', 0);
+      storage.deleteMode = dg.int('mode', 0);
+      hasAny = true;
+    }
+  } else if (idname === 'FunctionNodeRandomValue' && storagePtr !== 0n) {
+    const rv = readPointerStruct(file, storagePtr, 'NodeRandomValue', treeOwner);
+    if (rv) {
+      storage.randomDataType = rv.int('data_type', 0);
+      hasAny = true;
+    }
+  } else if (idname === 'GeometryNodePointsToVolume' && storagePtr !== 0n) {
+    const pv = readPointerStruct(file, storagePtr, 'NodeGeometryPointsToVolume', treeOwner);
+    if (pv) {
+      storage.pointsToVolumeResMode = pv.int('resolution_mode', 0);
+      hasAny = true;
+    }
+  } else if (idname === 'GeometryNodeVolumeToMesh' && storagePtr !== 0n) {
+    const vm = readPointerStruct(file, storagePtr, 'NodeGeometryVolumeToMesh', treeOwner);
+    if (vm) {
+      storage.volumeToMeshResMode = vm.int('resolution_mode', 0);
       hasAny = true;
     }
   } else if (
@@ -450,21 +489,25 @@ function readModifierSettings(
   objectsByAddr: Map<bigint, BlendObjectData>,
   materialsByAddr: Map<bigint, BlendMaterialData>,
   referencedObjectAddrs: Set<bigint>,
+  referencedCollectionAddrs: Set<bigint>,
 ): {
   modifierInputs: Record<string, number | boolean | number[] | string | null>;
+  inputAttributeMap: Record<string, string>;
   outputAttributeMap: Record<string, string>;
 } {
   const modifierInputs: Record<string, number | boolean | number[] | string | null> = {};
+  const inputAttributeMap: Record<string, string> = {};
   const outputAttributeMap: Record<string, string> = {};
 
   const settings = mod.sub('settings');
-  if (!settings) return { modifierInputs, outputAttributeMap };
+  if (!settings) return { modifierInputs, inputAttributeMap, outputAttributeMap };
   const propsPtr = settings.ptr('properties');
-  if (propsPtr === 0n) return { modifierInputs, outputAttributeMap };
+  if (propsPtr === 0n) return { modifierInputs, inputAttributeMap, outputAttributeMap };
   const propRoot = readPointerStruct(file, propsPtr, 'IDProperty', mod.ownerAddress);
   const data = propRoot?.sub('data');
-  if (!data) return { modifierInputs, outputAttributeMap };
+  if (!data) return { modifierInputs, inputAttributeMap, outputAttributeMap };
 
+  const rawProps = new Map<string, number | boolean | number[] | string | null>();
   const le = file.header.endianness === 'little';
   for (const ch of data.listBase('group', 'IDProperty')) {
     const key = ch.string('name');
@@ -527,13 +570,15 @@ function readModifierSettings(
       dv.setInt32(0, cd.int('val', 0), true);
       dv.setInt32(4, cd.int('val2', 0), true);
       decoded = dv.getFloat64(0, true);
-    } else if (type === 9) {
-      // IDP_ID (Material / Object / Collection datablock reference)
+    } else if (type === 7 || type === 9) {
+      // IDP_ID (DNA_ID.h = 7): Material / Object / Collection datablock reference
       const ptr = cd.ptr('pointer');
       if (ptr !== 0n) {
         const mat = materialsByAddr.get(ptr);
         const ob = objectsByAddr.get(ptr);
         if (ob) referencedObjectAddrs.add(ptr);
+        const targetBlk = resolveBlock(file, ptr, mod.ownerAddress);
+        if (targetBlk?.code === 'GR') referencedCollectionAddrs.add(ptr);
         decoded = mat?.name ?? ob?.name ?? readIdNameAtPtr(file, ptr, mod.ownerAddress) ?? null;
       } else {
         decoded = null;
@@ -543,23 +588,73 @@ function readModifierSettings(
       decoded = cd.int('val', 0) !== 0;
     }
 
-    if (decoded === undefined) continue;
+    if (decoded !== undefined) {
+      rawProps.set(key, decoded);
+    }
+  }
 
-    if (key.endsWith('_attribute_name') && typeof decoded === 'string' && decoded.length > 0) {
-      const baseIdent = key.slice(0, -'_attribute_name'.length);
-      outputAttributeMap[baseIdent] = decoded;
+  for (const [key, decoded] of rawProps.entries()) {
+    if (key.endsWith('_attribute_name')) {
+      if (typeof decoded === 'string' && decoded.length > 0) {
+        const baseIdent = key.slice(0, -'_attribute_name'.length);
+        const useAttrKey = `${baseIdent}_use_attribute`;
+        if (rawProps.has(useAttrKey)) {
+          const useFlag = rawProps.get(useAttrKey);
+          if (useFlag === true || (typeof useFlag === 'number' && useFlag !== 0)) {
+            inputAttributeMap[baseIdent] = decoded;
+          }
+        } else {
+          outputAttributeMap[baseIdent] = decoded;
+        }
+      }
     } else if (!key.endsWith('_use_attribute')) {
       modifierInputs[key] = decoded;
     }
   }
 
-  return { modifierInputs, outputAttributeMap };
+  return { modifierInputs, inputAttributeMap, outputAttributeMap };
 }
 
 export function createBaseMeshSnapshot(
   raw: RawMeshData,
   materialsByAddr: Map<bigint, BlendMaterialData>,
+  vertexGroupNames?: string[],
 ): GNBaseMeshSnapshot {
+  let pointFloatAttrs: Record<string, Float32Array> | undefined;
+  if (raw.pointFloatAttrs) {
+    pointFloatAttrs = {};
+    for (const [k, arr] of Object.entries(raw.pointFloatAttrs)) {
+      pointFloatAttrs[k] = new Float32Array(arr);
+    }
+  }
+  const vgNames =
+    raw.vertexGroupNames && raw.vertexGroupNames.length > 0
+      ? raw.vertexGroupNames
+      : vertexGroupNames ?? [];
+  if (raw.deformWeights && vgNames.length > 0 && vgNames.length <= 32 && raw.totVert > 0) {
+    const arrays: Array<Float32Array | null> = new Array(vgNames.length).fill(null);
+    for (let v = 0; v < raw.totVert; v++) {
+      const entries = raw.deformWeights[v];
+      if (!entries) continue;
+      for (const e of entries) {
+        if (e.groupIndex >= 0 && e.groupIndex < vgNames.length && e.weight > 1e-6) {
+          let arr = arrays[e.groupIndex];
+          if (!arr) {
+            arr = new Float32Array(raw.totVert);
+            arrays[e.groupIndex] = arr;
+          }
+          arr[v] = e.weight;
+        }
+      }
+    }
+    for (let g = 0; g < vgNames.length; g++) {
+      const arr = arrays[g];
+      if (arr && vgNames[g]) {
+        if (!pointFloatAttrs) pointFloatAttrs = {};
+        pointFloatAttrs[vgNames[g]] = arr;
+      }
+    }
+  }
   return {
     name: raw.name,
     positionsBlender: new Float32Array(raw.positionsBlender),
@@ -570,6 +665,7 @@ export function createBaseMeshSnapshot(
     polySmooth: new Uint8Array(raw.polySmooth),
     loopUVsBlender: raw.loopUVsBlender ? new Float32Array(raw.loopUVsBlender) : null,
     materialNames: raw.materialSlots.map((a) => (a ? (materialsByAddr.get(a)?.name ?? null) : null)),
+    ...(pointFloatAttrs ? { pointFloatAttrs } : {}),
   };
 }
 
@@ -585,6 +681,7 @@ export function extractGeoNodesProgram(
   objectsByAddr: Map<bigint, BlendObjectData>,
   materialsByAddr: Map<bigint, BlendMaterialData>,
   rawMeshesByAddr: Map<bigint, RawMeshData>,
+  objectRawMeshesByAddr?: Map<bigint, RawMeshData>,
 ): ParsedGeoNodesProgram | null {
   const ngAddr = mod.ptr('node_group');
   if (ngAddr === 0n) return null;
@@ -595,6 +692,7 @@ export function extractGeoNodesProgram(
   const trees: Record<string, GNTreeIR> = {};
   const treeIdByAddr = new Map<bigint, string>();
   const referencedObjectAddrs = new Set<bigint>();
+  const referencedCollectionAddrs = new Set<bigint>();
   let hasSceneTime = false;
   let hasSimulationZone = false;
   let hasRepeatZone = false;
@@ -656,6 +754,7 @@ export function extractGeoNodesProgram(
           objectsByAddr,
           materialsByAddr,
           referencedObjectAddrs,
+          referencedCollectionAddrs,
         );
         availSocks.add(sAddr);
         sockIdentByAddr.set(sAddr, sIR.identifier);
@@ -676,10 +775,37 @@ export function extractGeoNodesProgram(
           objectsByAddr,
           materialsByAddr,
           referencedObjectAddrs,
+          referencedCollectionAddrs,
         );
         availSocks.add(sAddr);
         sockIdentByAddr.set(sAddr, sIR.identifier);
         outputs.push(sIR);
+      }
+
+      // FunctionNodeInput* nodes store their constant value in `bNode.storage` (not output default_value!)
+      if (storagePtr !== 0n && outputs.length > 0) {
+        if (idname === 'FunctionNodeInputVector') {
+          const iv = readPointerStruct(file, storagePtr, 'NodeInputVector', treeOwner);
+          const vec = iv?.floatArray('vector') ?? [];
+          if (vec.length >= 3) outputs[0].defaultValue = [vec[0], vec[1], vec[2]];
+        } else if (idname === 'FunctionNodeInputInt') {
+          const ii = readPointerStruct(file, storagePtr, 'NodeInputInt', treeOwner);
+          if (ii) outputs[0].defaultValue = ii.int('integer', 0);
+        } else if (idname === 'FunctionNodeInputBool') {
+          const ib = readPointerStruct(file, storagePtr, 'NodeInputBool', treeOwner);
+          if (ib) outputs[0].defaultValue = ib.int('boolean', 0) !== 0;
+        } else if (idname === 'FunctionNodeInputColor') {
+          const ic = readPointerStruct(file, storagePtr, 'NodeInputColor', treeOwner);
+          const col = ic?.floatArray('color') ?? [];
+          if (col.length >= 4) outputs[0].defaultValue = [col[0], col[1], col[2], col[3]];
+        } else if (idname === 'FunctionNodeInputString') {
+          const is = readPointerStruct(file, storagePtr, 'NodeInputString', treeOwner);
+          const strPtr = is?.ptr('string') ?? 0n;
+          if (strPtr !== 0n) {
+            const sb = resolveBlock(file, strPtr, treeOwner);
+            if (sb) outputs[0].defaultValue = readCStringFromSource(file.source, sb.dataOffset, sb.size);
+          }
+        }
       }
 
       let groupTreeId: string | null | undefined;
@@ -692,6 +818,7 @@ export function extractGeoNodesProgram(
         referencedObjectAddrs.add(idPtr);
         objectName = objectsByAddr.get(idPtr)?.name ?? readIdNameAtPtr(file, idPtr, treeOwner);
       } else if (idname === 'GeometryNodeCollectionInfo' && idPtr !== 0n) {
+        referencedCollectionAddrs.add(idPtr);
         collectionName = readIdNameAtPtr(file, idPtr, treeOwner);
       }
 
@@ -746,12 +873,13 @@ export function extractGeoNodesProgram(
   const rootTreeId = visitTree(ngAddr, mod.ownerAddress, 0);
   if (!rootTreeId) return null;
 
-  const { modifierInputs, outputAttributeMap } = readModifierSettings(
+  const { modifierInputs, inputAttributeMap, outputAttributeMap } = readModifierSettings(
     file,
     mod,
     objectsByAddr,
     materialsByAddr,
     referencedObjectAddrs,
+    referencedCollectionAddrs,
   );
 
   const referencedObjects: Record<string, GNObjectRefSnapshot> = {};
@@ -760,16 +888,128 @@ export function extractGeoNodesProgram(
     const refObj = objectsByAddr.get(obAddr);
     if (!refObj) continue;
     referencedObjectNames.push(refObj.name);
-    const refRaw = refObj.type === 'MESH' ? rawMeshesByAddr.get(refObj.dataAddress) : undefined;
+    const refRaw =
+      refObj.type === 'MESH'
+        ? (objectRawMeshesByAddr?.get(refObj.address) ?? rawMeshesByAddr.get(refObj.dataAddress))
+        : undefined;
     referencedObjects[refObj.name] = {
       name: refObj.name,
       matrixWorldBlender: [...refObj.matrixWorldBlender],
       mesh:
         refRaw && refRaw.totVert <= 50_000
-          ? createBaseMeshSnapshot(refRaw, materialsByAddr)
+          ? createBaseMeshSnapshot(refRaw, materialsByAddr, refObj.vertexGroupNames)
           : null,
     };
   }
+
+  // Extract deduplicated Collection snapshots for `GeometryNodeCollectionInfo` (recursively resolving
+  // Collection Instances & child collections — e.g. oak tree branches, oak leaves, and moss fronds!)
+  const collectionMeshes: Record<string, GNBaseMeshSnapshot> = {};
+  const referencedCollections: Record<string, GNCollectionRefSnapshot> = {};
+
+  const ensureCollectionMesh = (memObj: BlendObjectData): string | null => {
+    const modRaw = objectRawMeshesByAddr?.get(memObj.address);
+    const raw = modRaw ?? rawMeshesByAddr.get(memObj.dataAddress);
+    if (!raw || raw.totPoly <= 0) return null;
+    const key = modRaw ? `ob:${memObj.address.toString(16)}` : `me:${memObj.dataAddress.toString(16)}`;
+    if (!collectionMeshes[key]) {
+      collectionMeshes[key] = createBaseMeshSnapshot(raw, materialsByAddr, memObj.vertexGroupNames);
+    }
+    return key;
+  };
+
+  const collectInstancedMembers = (
+    colAddr: bigint,
+    parentMatB: number[],
+    out: GNCollectionMemberSnapshot[],
+    depth: number,
+    visited: Set<bigint>,
+  ) => {
+    if (colAddr === 0n || depth > 8 || visited.has(colAddr)) return;
+    visited.add(colAddr);
+    const col = readPointerStruct(file, colAddr, 'Collection');
+    if (!col) return;
+    const ofsArr = col.has('instance_offset')
+      ? col.floatArray('instance_offset')
+      : col.floatArray('dupli_ofs');
+    const ox = ofsArr[0] ?? 0, oy = ofsArr[1] ?? 0, oz = ofsArr[2] ?? 0;
+    const baseMat =
+      ox !== 0 || oy !== 0 || oz !== 0
+        ? mat4Multiply(parentMatB, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -ox, -oy, -oz, 1])
+        : parentMatB;
+
+    for (const go of col.listBase('gobject', 'CollectionObject')) {
+      const obAddr = go.ptr('ob');
+      const memObj = obAddr !== 0n ? objectsByAddr.get(obAddr) : undefined;
+      if (!memObj) continue;
+      const matW = mat4Multiply(baseMat, memObj.matrixWorldBlender);
+      if (memObj.type === 'MESH' && memObj.dataAddress !== 0n) {
+        const meshKey = ensureCollectionMesh(memObj);
+        if (meshKey) {
+          out.push({
+            objectName: memObj.name,
+            objectAddressHex: memObj.address.toString(16),
+            meshKey,
+            matrixBlender: matW,
+          });
+        }
+      } else if (memObj.instanceCollectionAddress !== 0n) {
+        collectInstancedMembers(memObj.instanceCollectionAddress, matW, out, depth + 1, new Set(visited));
+      }
+    }
+    for (const ch of col.listBase('children', 'CollectionChild')) {
+      collectInstancedMembers(ch.ptr('collection'), baseMat, out, depth + 1, visited);
+    }
+  };
+
+  for (const colAddr of referencedCollectionAddrs) {
+    const col = readPointerStruct(file, colAddr, 'Collection');
+    if (!col) continue;
+    const colName = col.idName(true);
+    if (!colName || referencedCollections[colName]) continue;
+    const ofsArr = col.has('instance_offset')
+      ? col.floatArray('instance_offset')
+      : col.floatArray('dupli_ofs');
+    const instanceOffset: [number, number, number] = [ofsArr[0] ?? 0, ofsArr[1] ?? 0, ofsArr[2] ?? 0];
+    const children: GNCollectionMemberSnapshot[][] = [];
+    const ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+    // Direct objects (each object / Collection Instance becomes a pickable child entry!)
+    for (const go of col.listBase('gobject', 'CollectionObject')) {
+      const obAddr = go.ptr('ob');
+      const memObj = obAddr !== 0n ? objectsByAddr.get(obAddr) : undefined;
+      if (!memObj) continue;
+      const group: GNCollectionMemberSnapshot[] = [];
+      if (memObj.type === 'MESH' && memObj.dataAddress !== 0n) {
+        const meshKey = ensureCollectionMesh(memObj);
+        if (meshKey) {
+          group.push({
+            objectName: memObj.name,
+            objectAddressHex: memObj.address.toString(16),
+            meshKey,
+            matrixBlender: [...memObj.matrixWorldBlender],
+          });
+        }
+      } else if (memObj.instanceCollectionAddress !== 0n) {
+        collectInstancedMembers(memObj.instanceCollectionAddress, memObj.matrixWorldBlender, group, 0, new Set());
+      }
+      if (group.length > 0) children.push(group);
+    }
+
+    // Child collections (each child collection becomes a child group)
+    for (const ch of col.listBase('children', 'CollectionChild')) {
+      const childColAddr = ch.ptr('collection');
+      if (childColAddr === 0n) continue;
+      const group: GNCollectionMemberSnapshot[] = [];
+      collectInstancedMembers(childColAddr, ident, group, 0, new Set());
+      if (group.length > 0) children.push(group);
+    }
+
+    referencedCollections[colName] = { name: colName, instanceOffset, children };
+  }
+
+  const hasCols = Object.keys(referencedCollections).length > 0;
+  const hasInputAttrs = Object.keys(inputAttributeMap).length > 0;
 
   return {
     objectName: obj.name,
@@ -778,14 +1018,16 @@ export function extractGeoNodesProgram(
     rootTreeId,
     trees,
     modifierInputs,
+    ...(hasInputAttrs ? { inputAttributeMap } : {}),
     outputAttributeMap,
     hasSceneTime,
     hasSimulationZone,
     hasRepeatZone,
     referencedObjectNames,
     referencedObjects,
+    ...(hasCols ? { referencedCollections, collectionMeshes } : {}),
     objectMatrixBlender: [...obj.matrixWorldBlender],
-    baseMesh: createBaseMeshSnapshot(baseMesh, materialsByAddr),
+    baseMesh: createBaseMeshSnapshot(baseMesh, materialsByAddr, obj.vertexGroupNames),
     materialIdByName: {},
   };
 }

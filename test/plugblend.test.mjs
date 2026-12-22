@@ -41,6 +41,7 @@ import {
   StreamingManager,
 } from '../dist/performance.js';
 import {
+  ConstraintSolver,
   PhysicsController,
   ScrollSyncController,
 } from '../dist/controls.js';
@@ -1018,5 +1019,147 @@ test('11. Mantaflow Liquid Parser, 3D FLIP/APIC Solver, Surface Nets Mesher & EE
     assert.ok(lavaVol > 1.0, `Expected watertight outward-CCW lava surface (signedVol > 1), got ${lavaVol.toFixed(3)}`);
     tracker.disposeAll();
     void t0;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. Production Rigged Character (Rain v3.4, Blender 5.02) & Procedural
+//     Geometry Nodes Environment (Oak Tree, Leaves & Moss, Blender 3.0)
+// ---------------------------------------------------------------------------
+test('12. Production Character Rig (Rain v3.4) & Procedural GeoNodes Environment (Tree Leaves & Moss)', async () => {
+  // 12a. Rain v3.4 (Blender 5.02: 2,166-bone CloudRig, 18 skinned meshes, WeightVGMix+Mask+Lattice+CorrectiveSmooth,
+  //      AttributeStorage ColorByte data_type=9, 19 library facial actions, Refraction cornea)
+  const rainPath = path.join(repoRoot, 'rain_v3.4.blend');
+  if (fs.existsSync(rainPath)) {
+    const parsedRain = await parseBlend(fs.readFileSync(rainPath));
+    assert.equal(parsedRain.header.version, '0502');
+    assert.equal(
+      parsedRain.warnings.length,
+      0,
+      `Expected 0 warnings on Rain v3.4, got: ${JSON.stringify(parsedRain.warnings.slice(0, 4))}`,
+    );
+
+    const sc = parsedRain.scenes[parsedRain.activeSceneIndex];
+    const skinnedNodes = sc.nodes.filter((n) => n.skin !== null);
+    assert.equal(skinnedNodes.length, 18, `Expected all 18 Rain character meshes skinned, got ${skinnedNodes.length}`);
+    for (const sn of skinnedNodes) {
+      assert.ok(
+        sn.skin.boneIndices && sn.skin.boneIndices.length > 0 && sn.skin.boneIndices.length < 300,
+        `Expected compact deform skeleton (<300 bones) on ${sn.name}, got ${sn.skin.boneIndices?.length}`,
+      );
+    }
+
+    // Verify Blender 5.02 AttributeStorage ColorByte (data_type=9) survived Mirror/Solidify/Mask/Subsurf!
+    const meshById = new Map(parsedRain.meshes.map((m) => [m.id, m]));
+    const bodyNode = sc.nodes.find((n) => n.name === 'GEO-rain-body');
+    const eyesNode = sc.nodes.find((n) => n.name === 'GEO-rain-eyes');
+    const hairNode = sc.nodes.find((n) => n.name === 'GEO-rain-hair_main');
+    assert.ok(bodyNode && eyesNode && hairNode);
+    const bodyAttrs = Object.keys(meshById.get(bodyNode.meshId)?.primitives[0]?.customAttributes ?? {});
+    const eyesAttrs = Object.keys(meshById.get(eyesNode.meshId)?.primitives[0]?.customAttributes ?? {});
+    const hairAttrs = Object.keys(meshById.get(hairNode.meshId)?.primitives[0]?.customAttributes ?? {});
+    assert.ok(bodyAttrs.includes('Col') && bodyAttrs.includes('SSS'), `Expected Col & SSS on body, got ${bodyAttrs}`);
+    assert.ok(eyesAttrs.includes('Col') && eyesAttrs.includes('Reflections'), `Expected Col & Reflections on eyes, got ${eyesAttrs}`);
+    assert.ok(hairAttrs.includes('Mask'), `Expected Mask on hair, got ${hairAttrs}`);
+
+    // Verify 19 standalone facial expression library actions extracted cleanly without auto-playing
+    assert.equal(parsedRain.animations.length, 19);
+    assert.ok(parsedRain.animations.every((a) => a.isLibraryAction === true));
+
+    // Verify MAT-rain.cornea is clear refractive glass (never dark opaque!)
+    const corneaMat = parsedRain.materials.find((m) => m.name === 'MAT-rain.cornea');
+    assert.ok(corneaMat && corneaMat.alphaMode === 'BLEND' && corneaMat.transmissionFactor >= 0.9);
+
+    // Verify 3-tile Blender UDIM packed textures (1001 body, 1002 hands, 1003 head) extracted!
+    const bodyDiffImg = parsedRain.images.find((im) => im.name.includes('rain_body_diffuse'));
+    assert.ok(
+      bodyDiffImg && bodyDiffImg.udimTiles && bodyDiffImg.udimTiles.length === 3,
+      `Expected 3 packed UDIM tiles (1001/1002/1003) on rain_body_diffuse, got ${bodyDiffImg?.udimTiles?.length}`,
+    );
+
+    // Hydrate into Three.js and verify SkinnedMesh binding + identity bindMatrix + compact skeletons
+    // + zero rest distortion even after ConstraintSolver.update()!
+    const tracker = new ResourceTracker();
+    const builtRain = await buildThreeSceneFromParsed(parsedRain, tracker);
+    const cs = new ConstraintSolver(builtRain.root, sc.constraints, builtRain.curvePaths);
+    cs.update();
+    builtRain.root.updateMatrixWorld(true);
+    let threeSkinnedCount = 0;
+    builtRain.root.traverse((obj) => {
+      if (obj instanceof THREE.SkinnedMesh) {
+        threeSkinnedCount++;
+        assert.ok(obj.skeleton && obj.skeleton.bones.length > 0 && obj.skeleton.bones.length < 300);
+      }
+    });
+    assert.ok(threeSkinnedCount >= 18, `Expected >=18 bound THREE.SkinnedMesh objects, got ${threeSkinnedCount}`);
+    const bodyObj = builtRain.objectsByName.get('GEO-rain-body');
+    let bodySm = null;
+    bodyObj?.traverse((o) => { if (o instanceof THREE.SkinnedMesh) bodySm = o; });
+    assert.ok(bodySm, 'Expected SkinnedMesh on GEO-rain-body');
+    bodySm.skeleton.update();
+    const bPos = bodySm.geometry.attributes.position;
+    const vTmp = new THREE.Vector3(), vOrig = new THREE.Vector3();
+    let maxRestErr = 0;
+    for (let vi = 0; vi < bPos.count; vi += 16) {
+      vOrig.fromBufferAttribute(bPos, vi);
+      vTmp.copy(vOrig);
+      bodySm.applyBoneTransform(vi, vTmp);
+      maxRestErr = Math.max(maxRestErr, vTmp.distanceTo(vOrig));
+    }
+    assert.ok(maxRestErr < 1e-4, `Expected zero rest distortion on Rain body/arms, got ${maxRestErr.toFixed(5)}`);
+    tracker.disposeAll();
+  }
+
+  // 12b. Oak Tree, Leaves & Moss (Blender 3.0: 2 scenes, 257 recursive Collection Instances,
+  //      10 NodesModifierData including CollectionInfo + Poisson Disk + Points-to-Volume + Volume-to-Mesh!)
+  const mossPath = path.join(repoRoot, 'tree_leaves_moss_geo-nodes-demo.blend');
+  if (fs.existsSync(mossPath)) {
+    const parsedMoss = await parseBlend(fs.readFileSync(mossPath));
+    assert.equal(parsedMoss.header.version, '300');
+    assert.equal(
+      parsedMoss.warnings.length,
+      0,
+      `Expected 0 warnings on Tree Leaves & Moss, got: ${JSON.stringify(parsedMoss.warnings.slice(0, 4))}`,
+    );
+
+    const sc = parsedMoss.scenes[parsedMoss.activeSceneIndex];
+    const leafBatches = sc.geoNodesBatches.filter((b) => b.sourceObjectName === 'Tree_Leaves');
+    const treeMossBatches = sc.geoNodesBatches.filter((b) => b.sourceObjectName === 'Tree_Moss');
+    const rockMossBatches = sc.geoNodesBatches.filter((b) => b.sourceObjectName.startsWith('rock'));
+    assert.equal(leafBatches.length, 3, 'Expected 3 oak leaf cluster prototype batches');
+    assert.equal(treeMossBatches.length, 4, 'Expected 4 tree moss frond prototype batches');
+    assert.ok(rockMossBatches.length >= 12, `Expected >=12 rock moss batches, got ${rockMossBatches.length}`);
+
+    const totalLeaves = leafBatches.reduce((s, b) => s + b.count, 0);
+    const totalTreeMoss = treeMossBatches.reduce((s, b) => s + b.count, 0);
+    assert.ok(totalLeaves > 10_000, `Expected >10,000 oak leaf clusters, got ${totalLeaves}`);
+    assert.ok(totalTreeMoss > 10_000, `Expected >10,000 tree moss fronds, got ${totalTreeMoss}`);
+
+    // Verify Surface Nets realized Moss Base cushion geometry on Tree_Moss
+    const treeMossNode = sc.nodes.find((n) => n.name === 'Tree_Moss');
+    const treeMossMesh = treeMossNode
+      ? parsedMoss.meshes.find((m) => m.id === treeMossNode.meshId)
+      : undefined;
+    assert.ok(
+      treeMossMesh && treeMossMesh.triangleCount > 50_000,
+      `Expected Surface Nets Moss Base cushion mesh (>50K tris), got ${treeMossMesh?.triangleCount}`,
+    );
+
+    // Verify ShaderNodeRGB output default_value extracted cleanly on Moss Base (deep olive green, never null/black!)
+    const mossBaseMat = parsedMoss.materials.find((m) => m.name === 'Moss Base');
+    const rgbNode = mossBaseMat?.proceduralShader?.nodes.find((n) => n.idname === 'ShaderNodeRGB');
+    assert.ok(
+      rgbNode && Array.isArray(rgbNode.outputs[0]?.defaultValue) && rgbNode.outputs[0].defaultValue[1] > 0.05,
+      `Expected green RGB output defaultValue on Moss Base, got ${JSON.stringify(rgbNode?.outputs[0]?.defaultValue)}`,
+    );
+
+    // Hydrate into Three.js and verify fair-share InstancedMesh batches + compiled procedural shaders
+    const tracker = new ResourceTracker();
+    const builtMoss = await buildThreeSceneFromParsed(parsedMoss, tracker);
+    assert.ok(builtMoss.instancedBatches >= 20, `Expected >=20 InstancedMesh batches, got ${builtMoss.instancedBatches}`);
+    assert.ok(builtMoss.proceduralMaterials >= 6, `Expected >=6 procedural shader materials, got ${builtMoss.proceduralMaterials}`);
+    const mossMat = builtMoss.materialsByName.get('moss');
+    assert.ok(mossMat && mossMat.depthWrite === true, 'Expected moss fronds to stay depth-tested opaque');
+    tracker.disposeAll();
   }
 });

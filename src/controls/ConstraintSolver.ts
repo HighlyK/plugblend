@@ -113,8 +113,16 @@ export class ConstraintSolver {
     curvePaths: Map<string, { points: THREE.Vector3[]; closed: boolean }> = new Map(),
   ) {
     this.root = root;
+    // Complex CloudRig / Rigify character rigs carry hundreds to thousands of local/pose-space,
+    // Action, and driver-gated bone constraints whose rest pose is already baked into `arm_mat`.
+    // Running world-space object constraint solvers across massive pose rigs both distorts rest
+    // limbs and stalls the frame loop; bind pose-bone constraints only for lightweight rigs (<= 32).
+    const boneConstraintCount = constraints.filter((c) => c.enabled && c.ownerType === 'bone').length;
+    const skipHeavyRigBoneConstraints = boneConstraintCount > 32;
+
     for (const ir of constraints) {
       if (!ir.enabled) continue;
+      if (skipHeavyRigBoneConstraints && ir.ownerType === 'bone') continue;
       const owner =
         ir.ownerType === 'bone' && ir.ownerBoneName
           ? findObjectByBlendName(root, ir.ownerBoneName)

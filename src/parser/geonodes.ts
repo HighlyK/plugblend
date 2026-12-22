@@ -675,12 +675,14 @@ export function evaluateGeometryNodesGraph(
   rawMeshesMap?: Map<bigint, RawMeshData>,
   timeline?: BlendTimelineInfo,
   postBevel?: { width: number; segments: number } | null,
+  objectRawMeshesMap?: Map<bigint, RawMeshData>,
 ): GeoNodesEvalResult {
   const ngAddr = mod.ptr('node_group');
   if (ngAddr === 0n) return { mesh: null, batches: [], program: null, evaluated: false };
 
   // 0. Try full Geometry Nodes VM first (supports Repeat Zones, Simulation Zones, SceneTime,
-  //    nested GeometryNodeGroups, Curves/CurveToMesh, Fields, CaptureAttribute, StoreNamedAttribute)
+  //    nested GeometryNodeGroups, CollectionInfo, DistributePointsOnFaces, PointsToVolume/VolumeToMesh,
+  //    Curves/CurveToMesh, Fields, CaptureAttribute, StoreNamedAttribute, and GPU InstancedMesh batches!)
   if (materialsMap && rawMeshesMap) {
     try {
       const program = extractGeoNodesProgram(
@@ -691,10 +693,10 @@ export function evaluateGeometryNodesGraph(
         objects,
         materialsMap,
         rawMeshesMap,
+        objectRawMeshesMap,
       );
       if (program) {
         if (postBevel) program.postBevel = postBevel;
-        // Check whether this graph actually uses nodes handled by the full VM cleanly
         const matAddrByName = new Map<string, bigint>();
         for (const [addr, mat] of materialsMap.entries()) {
           if (mat.name) matAddrByName.set(mat.name, addr);
@@ -709,14 +711,48 @@ export function evaluateGeometryNodesGraph(
           stepSimulation: false, // Frame 0 rest state at parse time; runtime steps live!
           materialAddrByName: matAddrByName,
         });
-        if (vmOut.supportedOps > 0 && vmOut.unsupportedOps === 0 && vmOut.realizedMesh.totPoly > 0) {
+        if (
+          vmOut.supportedOps > 0 &&
+          vmOut.unsupportedOps === 0 &&
+          (vmOut.realizedMesh.totPoly > 0 || vmOut.instanceBatches.length > 0)
+        ) {
+          // Convert VM prototype instance batches into GPU `GeoNodesInstanceBatch[]` (world Y-up matrices!)
+          const vmBatches: GeoNodesInstanceBatch[] = [];
+          for (const ib of vmOut.instanceBatches) {
+            let protoAddr = 0n;
+            try {
+              protoAddr = BigInt(`0x${ib.objectAddressHex}`);
+            } catch {
+              continue;
+            }
+            const protoObj = objects.get(protoAddr);
+            if (!protoObj || protoObj.type !== 'MESH' || protoObj.dataAddress === 0n) continue;
+            const matricesGltf = new Float32Array(ib.count * 16);
+            for (let i = 0; i < ib.count; i++) {
+              const localM = Array.from(ib.matricesBlender.subarray(i * 16, i * 16 + 16));
+              const worldB = mat4Multiply(sourceObj.matrixWorldBlender, localM);
+              matricesGltf.set(blenderMatrixToGltf(worldB), i * 16);
+            }
+            vmBatches.push({
+              sourceObjectName: sourceObj.name,
+              instanceObjectAddress: protoObj.address,
+              instanceMeshAddress: protoObj.dataAddress,
+              matricesGltf,
+              count: ib.count,
+              nodeGroupName: program.nodeGroupName,
+            });
+          }
+
           return {
-            mesh: {
-              ...vmOut.realizedMesh,
-              address: sourceMesh.address,
-              keyAddress: sourceMesh.keyAddress,
-            },
-            batches: [],
+            mesh:
+              vmOut.realizedMesh.totPoly > 0
+                ? {
+                    ...vmOut.realizedMesh,
+                    address: sourceMesh.address,
+                    keyAddress: sourceMesh.keyAddress,
+                  }
+                : null,
+            batches: vmBatches,
             program:
               program.hasSceneTime || program.hasSimulationZone || program.hasRepeatZone
                 ? program

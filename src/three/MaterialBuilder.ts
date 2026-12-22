@@ -55,8 +55,50 @@ function downscaleBitmapIfNeeded(
 }
 
 /**
- * Decodes raw packed image bytes (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `EXR`)
- * directly into a `THREE.Texture` with automatic `maxTextureSize` downscaling.
+ * Decodes a single raw encoded raster image (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`) into
+ * a browser drawable source (`ImageBitmap | HTMLImageElement | HTMLCanvasElement`).
+ */
+async function decodeSingleBrowserImage(
+  bytes: Uint8Array,
+  mimeType: string,
+  name: string,
+  maxTextureSize: number,
+): Promise<ImageBitmap | HTMLImageElement | HTMLCanvasElement | null> {
+  if (typeof Blob === 'undefined') return null;
+  const copyBytes = new Uint8Array(bytes.byteLength);
+  copyBytes.set(bytes);
+  const blob = new Blob([copyBytes.buffer], { type: mimeType });
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'none' });
+      return downscaleBitmapIfNeeded(bmp, maxTextureSize);
+    } catch {
+      // Fall through to HTMLImageElement
+    }
+  }
+  if (typeof Image !== 'undefined' && typeof URL !== 'undefined') {
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const el = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error(`Failed to decode image "${name}"`));
+        image.src = objectUrl;
+      });
+      return downscaleBitmapIfNeeded(el, maxTextureSize);
+    } catch {
+      return null;
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+  return null;
+}
+
+/**
+ * Decodes raw packed image bytes (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `EXR`,
+ * and multi-tile Blender UDIM atlases `1001/1002/1003/...`) directly into a `THREE.Texture`.
  */
 async function decodeImageToTexture(
   img: ParsedImage,
@@ -65,6 +107,79 @@ async function decodeImageToTexture(
   maxTextureSize: number,
   tracker: ResourceTracker,
 ): Promise<THREE.Texture | null> {
+  // 0. Multi-tile Blender UDIM packed image (`IMA_SRC_TILED = 6`) -> single GPU atlas canvas!
+  if (img.udimTiles && img.udimTiles.length > 1 && typeof document !== 'undefined') {
+    let maxCol = 0;
+    let maxRow = 0;
+    for (const tile of img.udimTiles) {
+      const idx = Math.max(0, tile.tileNumber - 1001);
+      const col = idx % 10;
+      const row = Math.floor(idx / 10);
+      if (col > maxCol) maxCol = col;
+      if (row > maxRow) maxRow = row;
+    }
+    const cols = Math.min(10, maxCol + 1);
+    const rows = Math.min(10, maxRow + 1);
+    const perTileCap = Math.max(256, Math.min(maxTextureSize, Math.floor(4096 / Math.max(cols, rows))));
+
+    const decodedTiles = await Promise.all(
+      img.udimTiles.map(async (tile) => ({
+        tileNumber: tile.tileNumber,
+        src: await decodeSingleBrowserImage(tile.bytes, tile.mimeType, `${img.name}.${tile.tileNumber}`, perTileCap),
+      })),
+    );
+    const valid = decodedTiles.filter(
+      (d): d is { tileNumber: number; src: ImageBitmap | HTMLImageElement | HTMLCanvasElement } => d.src !== null,
+    );
+    if (valid.length > 0) {
+      let tileW = 0;
+      let tileH = 0;
+      for (const d of valid) {
+        const w = 'width' in d.src ? d.src.width : 0;
+        const h = 'height' in d.src ? d.src.height : 0;
+        if (w > tileW) tileW = w;
+        if (h > tileH) tileH = h;
+      }
+      tileW = Math.max(64, Math.min(perTileCap, tileW || 512));
+      tileH = Math.max(64, Math.min(perTileCap, tileH || 512));
+
+      const atlas = document.createElement('canvas');
+      atlas.width = tileW * cols;
+      atlas.height = tileH * rows;
+      const ctx = atlas.getContext('2d');
+      if (ctx) {
+        for (const d of valid) {
+          const idx = Math.max(0, d.tileNumber - 1001);
+          const col = idx % 10;
+          const row = Math.floor(idx / 10);
+          if (col < cols && row < rows) {
+            ctx.drawImage(d.src, col * tileW, row * tileH, tileW, tileH);
+          }
+          if (typeof ImageBitmap !== 'undefined' && d.src instanceof ImageBitmap) {
+            d.src.close();
+          }
+        }
+        const tex = new THREE.CanvasTexture(atlas);
+        tex.name = img.name;
+        tex.flipY = false;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.anisotropy = maxAnisotropy;
+        tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.userData.udimGrid = [cols, rows];
+        if (rows === 1 && cols > 1) {
+          tex.repeat.set(1 / cols, 1);
+        }
+        tex.needsUpdate = true;
+        tracker.trackTexture(tex);
+        return tex;
+      }
+      for (const d of valid) {
+        if (typeof ImageBitmap !== 'undefined' && d.src instanceof ImageBitmap) d.src.close();
+      }
+    }
+  }
+
   if (!img.bytes || !img.mimeType) return null;
 
   // 1. Pure-TS TIFF decoder (browsers don't natively decode .tif!)
@@ -455,7 +570,9 @@ export class MaterialBuilder {
         if (imgIds.size > 0) {
           await Promise.all(
             Array.from(imgIds).map(async (iid) => {
-              const t = await this.getTexture(iid, true, imagesById);
+              const imgMeta = imagesById.get(iid);
+              const isNonColor = /non-color|raw|linear|data/i.test(imgMeta?.colorspace ?? '');
+              const t = await this.getTexture(iid, !isNonColor, imagesById);
               if (t) procTextures.set(iid, t);
             }),
           );

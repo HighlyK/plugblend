@@ -83,15 +83,18 @@ export async function extractImages(
     const lowerPath = filepath.toLowerCase();
     let isHdr = lowerPath.endsWith('.hdr') || lowerPath.endsWith('.exr');
 
-    const packedFileAddrs: bigint[] = [];
+    const packedEntries: Array<{ addr: bigint; tileNumber: number }> = [];
     const directPf = im.ptr('packedfile');
-    if (directPf !== 0n) packedFileAddrs.push(directPf);
+    if (directPf !== 0n) packedEntries.push({ addr: directPf, tileNumber: 1001 });
 
     if (im.has('packedfiles')) {
       const pfEntries = im.listBase('packedfiles', 'ImagePackedFile');
       for (const entry of pfEntries) {
         const pfPtr = entry.ptr('packedfile');
-        if (pfPtr !== 0n) packedFileAddrs.push(pfPtr);
+        if (pfPtr !== 0n) {
+          const tileNum = entry.int('tile_number', 1001) || 1001;
+          packedEntries.push({ addr: pfPtr, tileNumber: tileNum });
+        }
       }
     }
 
@@ -101,9 +104,12 @@ export async function extractImages(
     let packed = false;
     let payload: Uint8Array | null = null;
     let mimeType: string | null = null;
+    const udimTiles: Array<{ tileNumber: number; bytes: Uint8Array; mimeType: string }> = [];
+    const seenTileNums = new Set<number>();
 
-    for (const pfAddr of packedFileAddrs) {
-      const pf = readPointerStruct(file, pfAddr, 'PackedFile', im.ownerAddress);
+    for (const entry of packedEntries) {
+      if (seenTileNums.has(entry.tileNumber)) continue;
+      const pf = readPointerStruct(file, entry.addr, 'PackedFile', im.ownerAddress);
       if (!pf) continue;
       const size = pf.int('size', 0);
       const dataAddr = pf.ptr('data');
@@ -115,22 +121,36 @@ export async function extractImages(
         const headerBytes = file.source.readBytes(dataBlock.dataOffset, Math.min(16, actualSize));
         const detected = detectImageMimeType(headerBytes);
         if (detected.mimeType) {
-          mimeType = detected.mimeType;
+          seenTileNums.add(entry.tileNumber);
+          if (!mimeType) mimeType = detected.mimeType;
           isHdr = isHdr || detected.isHdr;
           if (shouldLoadPayload) {
             // Copy out cleanly when paged so LRU frame eviction never invalidates payload
             const rawSlice = file.source.readBytes(dataBlock.dataOffset, actualSize);
-            payload = file.source.isPaged ? rawSlice.slice() : rawSlice;
+            const tileBytes = file.source.isPaged ? rawSlice.slice() : rawSlice;
+            if (!payload || entry.tileNumber === 1001) {
+              payload = tileBytes;
+              mimeType = detected.mimeType;
+            }
+            udimTiles.push({
+              tileNumber: entry.tileNumber,
+              bytes: tileBytes,
+              mimeType: detected.mimeType,
+            });
           }
-        } else {
+        } else if (!mimeType) {
           warnings.push({
             code: 'IMAGE_FORMAT_UNSUPPORTED',
             message: `Packed image "${name}" (${filepath}) uses an unrecognized image container and was skipped.`,
             imagePath: filepath,
           });
         }
-        break;
+        // Only continue extracting additional entries when multiple packed tiles exist (UDIM)
+        if (packedEntries.length <= 1) break;
       }
+    }
+    if (udimTiles.length > 1) {
+      udimTiles.sort((a, b) => a.tileNumber - b.tileNumber);
     }
 
     if (!payload && shouldLoadPayload && filepath && resolveExternalAsset) {
@@ -164,6 +184,7 @@ export async function extractImages(
       colorspace,
       isHdr,
       bytes: payload,
+      ...(udimTiles.length > 1 ? { udimTiles } : {}),
     });
   }
 

@@ -1104,7 +1104,7 @@ window.addEventListener('keydown', (e) => {
 // Discover optional local demo .blend files (dev only), then boot showcase asset
 void discoverLocalDemoBlends().then(() => {
   const params = new URLSearchParams(window.location.search);
-  const requested = params.get('asset');
+  const requested = params.get('asset') ?? params.get('demo');
   if (requested && (requested === 'scene' || requested === 'beach' || localDemoUrls.has(requested))) {
     assetSelect.value = requested;
     return loadNamedAsset(requested);

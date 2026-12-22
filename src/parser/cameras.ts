@@ -112,7 +112,7 @@ export function extractCompositor(
   for (const nr of nodeReaders) {
     const idname = nr.string('idname');
     const flag = nr.int('flag', 0);
-    const muted = (flag & 65536) !== 0; // NODE_MUTED = 1 << 16
+    const muted = (flag & 0x200) !== 0; // NODE_MUTED = 1 << 9 (DNA_node_types.h)
     nodeTypes.push(idname);
     if (muted) continue;
 

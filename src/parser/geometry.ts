@@ -506,6 +506,7 @@ function readRawLegacyMesh(
   }
 
   let loopColors: Uint8Array | null = null;
+  let loopVec3Attrs: Record<string, Float32Array> | undefined;
   const colLayers = ldataLayers.filter((l) => l.type === CD_MLOOPCOL && l.block !== null);
   const chosenCol =
     colLayers.find((l) => l.activeRnd !== 0) ??
@@ -521,6 +522,27 @@ function readRawLegacyMesh(
     loopColors = new Uint8Array(actualLoops * 4);
     loopColors.set(file.source.readBytes(colBlock.dataOffset, actualLoops * 4));
   }
+  if (actualLoops <= 250_000 && colLayers.length > 0) {
+    for (const cl of colLayers) {
+      if (!cl.block || !cl.name || cl.block.size < actualLoops * 4) continue;
+      const bytes = file.source.readBytes(cl.block.dataOffset, actualLoops * 4);
+      const lin = new Float32Array(actualLoops * 3);
+      for (let i = 0; i < actualLoops; i++) {
+        const r = bytes[i * 4] / 255;
+        const g = bytes[i * 4 + 1] / 255;
+        const b = bytes[i * 4 + 2] / 255;
+        lin[i * 3] = r <= 0.04045 ? r / 12.92 : Math.pow((r + 0.055) / 1.055, 2.4);
+        lin[i * 3 + 1] = g <= 0.04045 ? g / 12.92 : Math.pow((g + 0.055) / 1.055, 2.4);
+        lin[i * 3 + 2] = b <= 0.04045 ? b / 12.92 : Math.pow((b + 0.055) / 1.055, 2.4);
+      }
+      if (!loopVec3Attrs) loopVec3Attrs = {};
+      loopVec3Attrs[cl.name] = lin;
+    }
+  }
+
+  const vertexGroupNames = me.has('vertex_group_names')
+    ? me.listBase('vertex_group_names', 'bDeformGroup').map((g) => g.string('name'))
+    : [];
 
   const deformLayer = needDeformWeights
     ? vdataLayers.find((l) => l.type === CD_MDEFORMVERT && l.dataAddress !== 0n)
@@ -550,6 +572,8 @@ function readRawLegacyMesh(
     shapeKeys,
     materialSlots,
     keyAddress,
+    ...(loopVec3Attrs ? { loopVec3Attrs } : {}),
+    ...(vertexGroupNames.length > 0 ? { vertexGroupNames } : {}),
   };
 }
 
@@ -738,77 +762,175 @@ function readRawModernSoaMesh(
   }
 
   let loopColors: Uint8Array | null = null;
-  const b5ColorAttr = b5Attrs.find(
+  let loopVec3Attrs: Record<string, Float32Array> | undefined;
+  const srgbByteToLin = (b: number): number => {
+    const c = b / 255;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  // Blender 5.0+ AttributeStorage: dataType 8 = ColorFloat (16B RGBA), 9 = ColorByte (4B RGBA sRGB)
+  // (Legacy pre-5.0 experimental codes 1/2 kept for compatibility)
+  const b5ColorAttrs = b5Attrs.filter(
     (a) =>
       (a.domain === 3 || a.domain === 0) &&
-      (a.dataType === 1 || a.dataType === 2) &&
+      (a.dataType === 8 || a.dataType === 9 || a.dataType === 1 || a.dataType === 2) &&
       !a.name.startsWith('.') &&
       !a.isSingle,
   );
-  if (b5ColorAttr) {
-    if (b5ColorAttr.domain === 3) {
-      if (b5ColorAttr.dataType === 1 && b5ColorAttr.block.size >= actualLoops * 16) {
-        loopColors = new Uint8Array(actualLoops * 4);
-        const { view: cv, offset: co } = file.source.sliceView(
-          b5ColorAttr.block.dataOffset,
-          actualLoops * 16,
-        );
-        for (let i = 0; i < actualLoops * 4; i++) {
-          const val = cv.getFloat32(co + i * 4, le);
-          loopColors[i] = Math.max(0, Math.min(255, Math.round(val * 255)));
-        }
-      } else if (b5ColorAttr.dataType === 2 && b5ColorAttr.block.size >= actualLoops * 4) {
-        loopColors = new Uint8Array(actualLoops * 4);
-        loopColors.set(file.source.readBytes(b5ColorAttr.block.dataOffset, actualLoops * 4));
-      }
-    } else if (b5ColorAttr.domain === 0) {
-      if (b5ColorAttr.dataType === 1 && b5ColorAttr.block.size >= actualVerts * 16) {
-        loopColors = new Uint8Array(actualLoops * 4);
-        const { view: cv, offset: co } = file.source.sliceView(
-          b5ColorAttr.block.dataOffset,
-          actualVerts * 16,
-        );
-        for (let i = 0; i < actualLoops; i++) {
-          const vIdx = loopVerts[i];
-          const srcO = co + vIdx * 16;
-          for (let c = 0; c < 4; c++) {
-            loopColors[i * 4 + c] = Math.max(0, Math.min(255, Math.round(cv.getFloat32(srcO + c * 4, le) * 255)));
+  if (b5ColorAttrs.length > 0) {
+    const readAttrName = (fieldName: string): string => {
+      const p = me.ptr(fieldName);
+      const blk = resolveBlock(file, p, owner);
+      return blk ? readCStringFromSource(file.source, blk.dataOffset, blk.size) : '';
+    };
+    const defaultColName =
+      readAttrName('default_color_name') || readAttrName('active_color_name');
+    const chosenB5Col =
+      (defaultColName ? b5ColorAttrs.find((a) => a.name === defaultColName) : undefined) ??
+      b5ColorAttrs.find((a) => a.name === 'Col') ??
+      b5ColorAttrs[0];
+
+    const decodeB5Color = (
+      attr: Blender5AttributeInfo,
+    ): { bytes: Uint8Array; linearRgb: Float32Array } | null => {
+      const isFloat = attr.dataType === 8 || attr.dataType === 1;
+      if (attr.domain === 3) {
+        if (isFloat && attr.block.size >= actualLoops * 16) {
+          const bytes = new Uint8Array(actualLoops * 4);
+          const linearRgb = new Float32Array(actualLoops * 3);
+          const { view: cv, offset: co } = file.source.sliceView(
+            attr.block.dataOffset,
+            actualLoops * 16,
+          );
+          for (let i = 0; i < actualLoops; i++) {
+            const o = co + i * 16;
+            const r = cv.getFloat32(o, le);
+            const g = cv.getFloat32(o + 4, le);
+            const b = cv.getFloat32(o + 8, le);
+            const a = cv.getFloat32(o + 12, le);
+            linearRgb[i * 3] = r;
+            linearRgb[i * 3 + 1] = g;
+            linearRgb[i * 3 + 2] = b;
+            bytes[i * 4] = Math.max(0, Math.min(255, Math.round(r * 255)));
+            bytes[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+            bytes[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+            bytes[i * 4 + 3] = Math.max(0, Math.min(255, Math.round(a * 255)));
           }
+          return { bytes, linearRgb };
         }
-      } else if (b5ColorAttr.dataType === 2 && b5ColorAttr.block.size >= actualVerts * 4) {
-        loopColors = new Uint8Array(actualLoops * 4);
-        const colBytes = file.source.readBytes(b5ColorAttr.block.dataOffset, actualVerts * 4);
-        for (let i = 0; i < actualLoops; i++) {
-          const vIdx = loopVerts[i];
-          const srcO = vIdx * 4;
-          loopColors[i * 4] = colBytes[srcO];
-          loopColors[i * 4 + 1] = colBytes[srcO + 1];
-          loopColors[i * 4 + 2] = colBytes[srcO + 2];
-          loopColors[i * 4 + 3] = colBytes[srcO + 3];
+        if (!isFloat && attr.block.size >= actualLoops * 4) {
+          const bytes = new Uint8Array(actualLoops * 4);
+          bytes.set(file.source.readBytes(attr.block.dataOffset, actualLoops * 4));
+          const linearRgb = new Float32Array(actualLoops * 3);
+          for (let i = 0; i < actualLoops; i++) {
+            linearRgb[i * 3] = srgbByteToLin(bytes[i * 4]);
+            linearRgb[i * 3 + 1] = srgbByteToLin(bytes[i * 4 + 1]);
+            linearRgb[i * 3 + 2] = srgbByteToLin(bytes[i * 4 + 2]);
+          }
+          return { bytes, linearRgb };
         }
+      } else if (attr.domain === 0) {
+        if (isFloat && attr.block.size >= actualVerts * 16) {
+          const bytes = new Uint8Array(actualLoops * 4);
+          const linearRgb = new Float32Array(actualLoops * 3);
+          const { view: cv, offset: co } = file.source.sliceView(
+            attr.block.dataOffset,
+            actualVerts * 16,
+          );
+          for (let i = 0; i < actualLoops; i++) {
+            const vIdx = loopVerts[i];
+            const o = co + vIdx * 16;
+            const r = cv.getFloat32(o, le);
+            const g = cv.getFloat32(o + 4, le);
+            const b = cv.getFloat32(o + 8, le);
+            const a = cv.getFloat32(o + 12, le);
+            linearRgb[i * 3] = r;
+            linearRgb[i * 3 + 1] = g;
+            linearRgb[i * 3 + 2] = b;
+            bytes[i * 4] = Math.max(0, Math.min(255, Math.round(r * 255)));
+            bytes[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+            bytes[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+            bytes[i * 4 + 3] = Math.max(0, Math.min(255, Math.round(a * 255)));
+          }
+          return { bytes, linearRgb };
+        }
+        if (!isFloat && attr.block.size >= actualVerts * 4) {
+          const colBytes = file.source.readBytes(attr.block.dataOffset, actualVerts * 4);
+          const bytes = new Uint8Array(actualLoops * 4);
+          const linearRgb = new Float32Array(actualLoops * 3);
+          for (let i = 0; i < actualLoops; i++) {
+            const srcO = loopVerts[i] * 4;
+            const rb = colBytes[srcO], gb = colBytes[srcO + 1], bb = colBytes[srcO + 2];
+            bytes[i * 4] = rb;
+            bytes[i * 4 + 1] = gb;
+            bytes[i * 4 + 2] = bb;
+            bytes[i * 4 + 3] = colBytes[srcO + 3];
+            linearRgb[i * 3] = srgbByteToLin(rb);
+            linearRgb[i * 3 + 1] = srgbByteToLin(gb);
+            linearRgb[i * 3 + 2] = srgbByteToLin(bb);
+          }
+          return { bytes, linearRgb };
+        }
+      }
+      return null;
+    };
+
+    for (const ca of b5ColorAttrs) {
+      if (actualLoops > 250_000 && ca !== chosenB5Col) continue;
+      const decoded = decodeB5Color(ca);
+      if (!decoded) continue;
+      if (ca === chosenB5Col) loopColors = decoded.bytes;
+      if (actualLoops <= 250_000 && ca.name) {
+        if (!loopVec3Attrs) loopVec3Attrs = {};
+        loopVec3Attrs[ca.name] = decoded.linearRgb;
       }
     }
   } else {
-    const lColorLayer = ldata.find(
+    const lColorLayers = ldata.filter(
       (l) =>
         (l.type === CD_PROP_BYTE_COLOR || l.type === CD_PROP_COLOR || l.type === CD_MLOOPCOL) &&
         !l.name.startsWith('.') &&
         l.block !== null,
     );
-    if (lColorLayer?.block) {
-      if (lColorLayer.type === CD_PROP_COLOR && lColorLayer.block.size >= actualLoops * 16) {
-        loopColors = new Uint8Array(actualLoops * 4);
-        const { view: cv, offset: co } = file.source.sliceView(
-          lColorLayer.block.dataOffset,
-          actualLoops * 16,
-        );
-        for (let i = 0; i < actualLoops * 4; i++) {
-          const val = cv.getFloat32(co + i * 4, le);
-          loopColors[i] = Math.max(0, Math.min(255, Math.round(val * 255)));
+    const chosenCol =
+      lColorLayers.find((l) => l.activeRnd !== 0) ??
+      lColorLayers.find((l) => l.active !== 0) ??
+      lColorLayers[0] ??
+      null;
+    for (const cl of lColorLayers) {
+      if (!cl.block) continue;
+      if (actualLoops > 250_000 && cl !== chosenCol) continue;
+      if (cl.type === CD_PROP_COLOR && cl.block.size >= actualLoops * 16) {
+        const bytes = new Uint8Array(actualLoops * 4);
+        const linearRgb = new Float32Array(actualLoops * 3);
+        const { view: cv, offset: co } = file.source.sliceView(cl.block.dataOffset, actualLoops * 16);
+        for (let i = 0; i < actualLoops; i++) {
+          const o = co + i * 16;
+          const r = cv.getFloat32(o, le), g = cv.getFloat32(o + 4, le), b = cv.getFloat32(o + 8, le), a = cv.getFloat32(o + 12, le);
+          linearRgb[i * 3] = r; linearRgb[i * 3 + 1] = g; linearRgb[i * 3 + 2] = b;
+          bytes[i * 4] = Math.max(0, Math.min(255, Math.round(r * 255)));
+          bytes[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+          bytes[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+          bytes[i * 4 + 3] = Math.max(0, Math.min(255, Math.round(a * 255)));
         }
-      } else if (lColorLayer.block.size >= actualLoops * 4) {
-        loopColors = new Uint8Array(actualLoops * 4);
-        loopColors.set(file.source.readBytes(lColorLayer.block.dataOffset, actualLoops * 4));
+        if (cl === chosenCol) loopColors = bytes;
+        if (actualLoops <= 250_000 && cl.name) {
+          if (!loopVec3Attrs) loopVec3Attrs = {};
+          loopVec3Attrs[cl.name] = linearRgb;
+        }
+      } else if (cl.block.size >= actualLoops * 4) {
+        const bytes = new Uint8Array(actualLoops * 4);
+        bytes.set(file.source.readBytes(cl.block.dataOffset, actualLoops * 4));
+        if (cl === chosenCol) loopColors = bytes;
+        if (actualLoops <= 250_000 && cl.name) {
+          const linearRgb = new Float32Array(actualLoops * 3);
+          for (let i = 0; i < actualLoops; i++) {
+            linearRgb[i * 3] = srgbByteToLin(bytes[i * 4]);
+            linearRgb[i * 3 + 1] = srgbByteToLin(bytes[i * 4 + 1]);
+            linearRgb[i * 3 + 2] = srgbByteToLin(bytes[i * 4 + 2]);
+          }
+          if (!loopVec3Attrs) loopVec3Attrs = {};
+          loopVec3Attrs[cl.name] = linearRgb;
+        }
       }
     }
   }
@@ -849,6 +971,10 @@ function readRawModernSoaMesh(
     }
   }
 
+  const vertexGroupNames = me.has('vertex_group_names')
+    ? me.listBase('vertex_group_names', 'bDeformGroup').map((g) => g.string('name'))
+    : [];
+
   const deformLayer = needDeformWeights
     ? vdata.find((l) => l.type === CD_MDEFORMVERT && l.dataAddress !== 0n)
     : undefined;
@@ -879,8 +1005,10 @@ function readRawModernSoaMesh(
     keyAddress,
     pointFloatAttrs,
     pointVec3Attrs,
+    ...(loopVec3Attrs ? { loopVec3Attrs } : {}),
     edgeVerts,
     tearEdgeMask,
+    ...(vertexGroupNames.length > 0 ? { vertexGroupNames } : {}),
   };
 }
 
@@ -896,6 +1024,7 @@ export function extractRawMeshes(
   warnings: BlendWarning[],
   allowedMeshAddrs?: Set<bigint>,
   deformMeshAddrs?: Set<bigint>,
+  ignoreEmptyMeshAddrs?: Set<bigint>,
 ): Map<bigint, RawMeshData> {
   const rawMeshes = new Map<bigint, RawMeshData>();
   const meshBlocks = file.blocksByCode.get('ME') ?? [];
@@ -917,11 +1046,13 @@ export function extractRawMeshes(
       readRawModernSoaMesh(file, me, name, block.oldAddress, materialSlots, keyAddress, needDeform);
 
     if (!raw) {
-      warnings.push({
-        code: 'EMPTY_MESH',
-        message: `Mesh "${name}" has no polygon geometry and was skipped.`,
-        objectName: name,
-      });
+      if (!ignoreEmptyMeshAddrs || !ignoreEmptyMeshAddrs.has(block.oldAddress)) {
+        warnings.push({
+          code: 'EMPTY_MESH',
+          message: `Mesh "${name}" has no polygon geometry and was skipped.`,
+          objectName: name,
+        });
+      }
       continue;
     }
 

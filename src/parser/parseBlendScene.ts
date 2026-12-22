@@ -244,19 +244,29 @@ export async function parseBlendScene(
     // Also include meshes referenced by ParticleSystems / GeometryNodes ObjectInfo / CollectionInfo
     const neededMeshAddrs = new Set<bigint>();
     const deformMeshAddrs = new Set<bigint>();
+    const gnHostMeshAddrs = new Set<bigint>();
     for (const obj of objectsMap.values()) {
       const hasFluidMod = obj.modifiers.some(
         (m) => m.type === 'FluidModifierData' || m.type === 'FluidsimModifierData',
       );
+      const hasGnMod = obj.modifiers.some((m) => m.type === 'NodesModifierData');
       const isVisibleOrActive = includeHidden || activeObjAddrs.has(obj.address) || hasFluidMod || !source.isPaged;
       if (!isVisibleOrActive) continue;
       if (obj.type === 'MESH' && obj.dataAddress !== 0n) {
         neededMeshAddrs.add(obj.dataAddress);
+        if (hasGnMod) gnHostMeshAddrs.add(obj.dataAddress);
         const needsDeform =
           obj.armatureAddress !== 0n ||
+          obj.vertexGroupNames.length > 0 ||
           obj.modifiers.some(
             (m) =>
               m.type === 'ArmatureModifierData' ||
+              m.type === 'WeightVGMixModifierData' ||
+              m.type === 'MaskModifierData' ||
+              m.type === 'LatticeModifierData' ||
+              m.type === 'CorrectiveSmoothModifierData' ||
+              m.type === 'SmoothModifierData' ||
+              m.type === 'NodesModifierData' ||
               m.type === 'SolidifyModifierData' ||
               m.type === 'DisplaceModifierData' ||
               m.type === 'SimpleDeformModifierData' ||
@@ -323,6 +333,19 @@ export async function parseBlendScene(
       options.skipUnusedImages || source.isPaged ? referencedImages : undefined,
     );
 
+    // Suppress EMPTY_MESH warnings on unreferenced rig widget meshes (`WGT-*`) and empty GeoNodes hosts
+    const activeVisibleMeshAddrs = new Set<bigint>();
+    for (const addr of activeObjAddrs) {
+      const o = objectsMap.get(addr);
+      if (o?.type === 'MESH' && o.dataAddress !== 0n) activeVisibleMeshAddrs.add(o.dataAddress);
+    }
+    const ignoreEmptyMeshAddrs = new Set<bigint>();
+    for (const mb of file.blocksByCode.get('ME') ?? []) {
+      if (!activeVisibleMeshAddrs.has(mb.oldAddress) || gnHostMeshAddrs.has(mb.oldAddress)) {
+        ignoreEmptyMeshAddrs.add(mb.oldAddress);
+      }
+    }
+
     // 2. Raw Meshes + Curves & 3D Text
     emit('extracting-meshes', 0.56, 'Extracting mesh geometry, curves & 3D text…');
     const rawMeshes = extractRawMeshes(
@@ -330,6 +353,7 @@ export async function parseBlendScene(
       warnings,
       source.isPaged && !includeHidden ? neededMeshAddrs : undefined,
       deformMeshAddrs,
+      ignoreEmptyMeshAddrs,
     );
     const { curveRawMeshes, curvePaths } = tessellateCurves
       ? extractCurvesAndText(file, objectsMap)
@@ -343,66 +367,116 @@ export async function parseBlendScene(
     const { rigidBodies, pointCaches } = extractPhysics(file, objectsMap);
 
     // 4. Pure-TS Modifiers, GeoNodes Instancing & Skinning
+    // Two-pass order: evaluate standard/deform/weight modifiers FIRST (Pass A), then
+    // evaluate `NodesModifierData` (Pass B) so `CollectionInfo` sees modified branch/moss meshes!
     emit('evaluating-modifiers', 0.70, 'Evaluating pure-TS modifiers, skinning & instancing…');
     const meshesMap = new Map<bigint, BlendMeshData>();
     const objectMeshesMap = new Map<bigint, BlendMeshData>();
+    const objectRawMeshesMap = new Map<bigint, typeof rawMeshes extends Map<bigint, infer V> ? V : never>();
+    const skinBoneIndicesByObjAddr = new Map<bigint, number[]>();
     const geoNodesInstances: GeoNodesInstanceBatch[] = [];
     const geoNodesPrograms: Array<{ objectAddress: bigint; program: ParsedGeoNodesProgram }> = [];
     const activeSceneTimeline = blendScenes[activeSceneIndex]?.timeline;
     let evaluatedModifierCount = 0;
 
-    for (const obj of objectsMap.values()) {
-      if (source.isPaged && !includeHidden && !activeObjAddrs.has(obj.address)) continue;
-      if (obj.type !== 'MESH' && obj.type !== 'CURVE' && obj.type !== 'FONT') continue;
-      const raw = rawMeshes.get(obj.dataAddress);
-      if (!raw) continue;
+    const createEmptyHostRaw = (obj: (typeof objectsMap extends Map<bigint, infer V> ? V : never)) => ({
+      name: obj.name,
+      address: obj.dataAddress,
+      layout: 'modern-soa' as const,
+      totVert: 0,
+      totLoop: 0,
+      totPoly: 0,
+      positionsBlender: new Float32Array(0),
+      legacyNormalsBlender: null,
+      loopVerts: new Int32Array(0),
+      polyLoopStarts: new Int32Array(0),
+      polyLoopCounts: new Int32Array(0),
+      polyMatIndex: new Int16Array(0),
+      polySmooth: new Uint8Array(0),
+      loopUVsBlender: null,
+      loopColors: null,
+      deformWeights: null,
+      shapeKeys: [],
+      materialSlots: obj.materialOverrides.length > 0 ? [...obj.materialOverrides] : [],
+      keyAddress: 0n,
+      vertexGroupNames: obj.vertexGroupNames,
+    });
 
-      let finalRaw = raw;
-      let modified = false;
-      if (evaluateModifiers && obj.modifiers.length > 0 && obj.type === 'MESH') {
-        try {
-          const evalRes = evaluateObjectModifiers(
-            file,
-            obj,
-            raw,
-            objectsMap,
-            warnings,
-            extensions,
-            materialsMap,
-            rawMeshes,
-            activeSceneTimeline,
-          );
-          finalRaw = evalRes.mesh;
-          modified = evalRes.modified;
-          evaluatedModifierCount += evalRes.evaluatedCount;
-          if (evalRes.geoNodesBatches.length > 0) {
-            geoNodesInstances.push(...evalRes.geoNodesBatches);
+    const allModObjects = Array.from(objectsMap.values());
+    const passAObjects = allModObjects.filter(
+      (o) => !o.modifiers.some((m) => m.type === 'NodesModifierData'),
+    );
+    const passBObjects = allModObjects.filter((o) =>
+      o.modifiers.some((m) => m.type === 'NodesModifierData'),
+    );
+
+    for (const passList of [passAObjects, passBObjects]) {
+      for (const obj of passList) {
+        if (source.isPaged && !includeHidden && !activeObjAddrs.has(obj.address)) continue;
+        if (obj.type !== 'MESH' && obj.type !== 'CURVE' && obj.type !== 'FONT') continue;
+        const hasGnMod = obj.modifiers.some((m) => m.type === 'NodesModifierData');
+        const raw =
+          rawMeshes.get(obj.dataAddress) ??
+          (obj.type === 'MESH' && hasGnMod ? createEmptyHostRaw(obj) : undefined);
+        if (!raw) continue;
+
+        let finalRaw = raw;
+        let modified = false;
+        if (evaluateModifiers && obj.modifiers.length > 0 && obj.type === 'MESH') {
+          try {
+            const evalRes = evaluateObjectModifiers(
+              file,
+              obj,
+              raw,
+              objectsMap,
+              warnings,
+              extensions,
+              materialsMap,
+              rawMeshes,
+              activeSceneTimeline,
+              objectRawMeshesMap,
+            );
+            finalRaw = evalRes.mesh;
+            modified = evalRes.modified;
+            evaluatedModifierCount += evalRes.evaluatedCount;
+            if (evalRes.geoNodesBatches.length > 0) {
+              geoNodesInstances.push(...evalRes.geoNodesBatches);
+            }
+            for (const prog of evalRes.geoNodesPrograms) {
+              geoNodesPrograms.push({ objectAddress: obj.address, program: prog });
+            }
+          } catch (err) {
+            warnings.push({
+              code: 'MODIFIER_FALLBACK',
+              message: `Modifier evaluation fallback on "${obj.name}": ${err instanceof Error ? err.message : String(err)}`,
+              objectName: obj.name,
+            });
           }
-          for (const prog of evalRes.geoNodesPrograms) {
-            geoNodesPrograms.push({ objectAddress: obj.address, program: prog });
+        }
+
+        if (modified) {
+          objectRawMeshesMap.set(obj.address, finalRaw);
+        }
+
+        if (finalRaw.totPoly <= 0) continue;
+
+        let skinData: { joints: Uint16Array; weights: Float32Array; usedBoneIndices: number[] } | null = null;
+        if (obj.armatureAddress !== 0n && finalRaw.deformWeights) {
+          const armObj = objectsMap.get(obj.armatureAddress);
+          const armature = armObj ? armaturesMap.get(armObj.dataAddress) : undefined;
+          if (armature) {
+            skinData = computeVertexSkinData(finalRaw, obj, armature);
+            if (skinData) {
+              skinBoneIndicesByObjAddr.set(obj.address, skinData.usedBoneIndices);
+            }
           }
-        } catch (err) {
-          warnings.push({
-            code: 'MODIFIER_FALLBACK',
-            message: `Modifier evaluation fallback on "${obj.name}": ${err instanceof Error ? err.message : String(err)}`,
-            objectName: obj.name,
-          });
         }
-      }
 
-      let skinData: { joints: Uint16Array; weights: Float32Array } | null = null;
-      if (obj.armatureAddress !== 0n && finalRaw.deformWeights) {
-        const armObj = objectsMap.get(obj.armatureAddress);
-        const armature = armObj ? armaturesMap.get(armObj.dataAddress) : undefined;
-        if (armature) {
-          skinData = computeVertexSkinData(finalRaw, obj, armature);
+        if (modified || skinData !== null) {
+          objectMeshesMap.set(obj.address, buildMeshFromRaw(finalRaw, skinData));
+        } else if (!meshesMap.has(raw.address)) {
+          meshesMap.set(raw.address, buildMeshFromRaw(raw, null));
         }
-      }
-
-      if (modified || skinData !== null) {
-        objectMeshesMap.set(obj.address, buildMeshFromRaw(finalRaw, skinData));
-      } else if (!meshesMap.has(raw.address)) {
-        meshesMap.set(raw.address, buildMeshFromRaw(raw, null));
       }
     }
 
@@ -439,6 +513,15 @@ export async function parseBlendScene(
         colorspace: img.colorspace,
         isHdr: img.isHdr,
         bytes: compactBytes,
+        ...(img.udimTiles && img.udimTiles.length > 1
+          ? {
+              udimTiles: img.udimTiles.map((t) => ({
+                tileNumber: t.tileNumber,
+                mimeType: t.mimeType,
+                bytes: detachCompact(t.bytes),
+              })),
+            }
+          : {}),
       });
     }
 
@@ -782,6 +865,7 @@ export async function parseBlendScene(
               const armId = armData ? armatureIdByAddr.get(armData.address) : undefined;
               const armNodeId = nodeIdByObjAddr.get(obj.armatureAddress);
               if (armObj && armData && armId !== undefined && armNodeId !== undefined) {
+                const usedBones = skinBoneIndicesByObjAddr.get(obj.address);
                 skin = {
                   armatureNodeId: armNodeId,
                   armatureId: armId,
@@ -789,7 +873,9 @@ export async function parseBlendScene(
                     armData,
                     obj.matrixWorldBlender,
                     armObj.matrixWorldBlender,
+                    usedBones,
                   ),
+                  ...(usedBones ? { boneIndices: usedBones } : {}),
                 };
               }
             }
@@ -1025,6 +1111,7 @@ export async function parseBlendScene(
           format: clip.format,
           duration: clip.duration,
           tracks,
+          ...(clip.isLibraryAction ? { isLibraryAction: true } : {}),
         });
       }
     }

@@ -43,6 +43,12 @@ export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
       img.bytes = detachCompact(img.bytes);
       add(img.bytes);
     }
+    if (img.udimTiles) {
+      for (const tile of img.udimTiles) {
+        tile.bytes = detachCompact(tile.bytes);
+        add(tile.bytes);
+      }
+    }
   }
 
   for (const mesh of scene.meshes) {
@@ -121,10 +127,22 @@ export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
           snap.loopUVsBlender = detachCompact(snap.loopUVsBlender);
           add(snap.loopUVsBlender);
         }
+        if (snap.pointFloatAttrs) {
+          for (const [k, arr] of Object.entries(snap.pointFloatAttrs)) {
+            const c = detachCompact(arr);
+            snap.pointFloatAttrs[k] = c;
+            add(c);
+          }
+        }
       };
       compactSnap(prog.baseMesh);
       for (const ref of Object.values(prog.referencedObjects)) {
         compactSnap(ref.mesh);
+      }
+      if (prog.collectionMeshes) {
+        for (const cm of Object.values(prog.collectionMeshes)) {
+          compactSnap(cm);
+        }
       }
     }
     for (const sim of sc.fluidSimulations ?? []) {

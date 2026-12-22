@@ -11,6 +11,11 @@ export interface PlayAnimationOptions {
   fadeInSeconds?: number;
 }
 
+function isLibraryClip(clip: THREE.AnimationClip): boolean {
+  const ud = (clip as unknown as { userData?: Record<string, unknown> }).userData;
+  return ud?.isLibraryAction === true;
+}
+
 export class AnimationController {
   public readonly mixer: THREE.AnimationMixer;
   public readonly clips: THREE.AnimationClip[];
@@ -25,9 +30,12 @@ export class AnimationController {
   constructor(root: THREE.Object3D, clips: THREE.AnimationClip[]) {
     this.mixer = new THREE.AnimationMixer(root);
     this.clips = clips;
-    if (clips.length > 0) {
-      this.activeIndex = 0;
-      this.activeAction = this.mixer.clipAction(clips[0]);
+    // Only pre-activate the first timeline-assigned (non-library) clip so character rigs
+    // with standalone pose/expression library actions stay in their clean rest pose on load.
+    const firstActiveIdx = clips.findIndex((c) => !isLibraryClip(c));
+    if (firstActiveIdx >= 0) {
+      this.activeIndex = firstActiveIdx;
+      this.activeAction = this.mixer.clipAction(clips[firstActiveIdx]);
       this.activeActions = [this.activeAction];
       this.activeAction.play();
       this.mixer.update(0);
@@ -35,19 +43,20 @@ export class AnimationController {
   }
 
   /**
-   * Plays all scene object action clips simultaneously (matching Blender's timeline playback
-   * where multiple objects each own an active Action, e.g. CameraAction + EmptyAction).
+   * Plays all timeline-assigned (non-library) scene action clips simultaneously
+   * (matching Blender's timeline playback where multiple objects each own an active Action).
    */
   playAll(opts: PlayAnimationOptions = {}): THREE.AnimationAction[] {
     if (this.clips.length === 0) return [];
     this.mixer.stopAllAction();
     this.activeActions = [];
     this.speed = opts.speed ?? this.speed;
-    let longestIdx = 0;
+    let longestIdx = -1;
     let longestDur = -1;
 
     for (let i = 0; i < this.clips.length; i++) {
       const clip = this.clips[i];
+      if (isLibraryClip(clip)) continue;
       const action = this.mixer.clipAction(clip);
       action.setLoop(opts.loop ?? THREE.LoopRepeat, Infinity);
       action.timeScale = this.speed;
@@ -58,12 +67,19 @@ export class AnimationController {
       this.activeActions.push(action);
       if (clip.duration > longestDur) {
         longestDur = clip.duration;
-        longestIdx = i;
+        longestIdx = this.activeActions.length - 1;
       }
     }
 
-    this.activeIndex = longestIdx;
-    this.activeAction = this.activeActions[longestIdx] ?? null;
+    if (this.activeActions.length === 0) {
+      this.activeIndex = -1;
+      this.activeAction = null;
+      this.playing = false;
+      return [];
+    }
+
+    this.activeAction = this.activeActions[longestIdx] ?? this.activeActions[0] ?? null;
+    this.activeIndex = this.activeAction ? this.clips.indexOf(this.activeAction.getClip()) : -1;
     this.playing = true;
     this.mixer.update(0);
     return this.activeActions;
@@ -101,16 +117,20 @@ export class AnimationController {
     this.speed = opts.speed ?? this.speed;
     nextAction.timeScale = this.speed;
 
-    if (this.activeAction && this.activeAction !== nextAction) {
+    if (this.activeActions.length > 0) {
       if (opts.fadeInSeconds && opts.fadeInSeconds > 0) {
+        for (const prev of this.activeActions) {
+          if (prev !== nextAction) prev.fadeOut(opts.fadeInSeconds);
+        }
         nextAction.reset().fadeIn(opts.fadeInSeconds).play();
-        this.activeAction.fadeOut(opts.fadeInSeconds);
       } else {
-        this.activeAction.stop();
+        for (const prev of this.activeActions) {
+          if (prev !== nextAction) prev.stop();
+        }
         nextAction.reset().play();
       }
     } else {
-      nextAction.play();
+      nextAction.reset().play();
     }
 
     if (opts.startTime !== undefined) {

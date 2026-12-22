@@ -188,7 +188,7 @@ export function extractMeshDeformWeights(
   const dvertAddr = vdataDeformAddr !== 0n ? vdataDeformAddr : meshReader.ptr('dvert');
   if (dvertAddr === 0n || totVert <= 0) return null;
 
-  const dvBlock = file.blockByAddress.get(dvertAddr);
+  const dvBlock = resolveBlock(file, dvertAddr, meshReader.ownerAddress);
   const dvStruct = file.dna.structsByName.get('MDeformVert');
   const dwStruct = file.dna.structsByName.get('MDeformWeight');
   if (!dvBlock || !dvStruct || !dwStruct) return null;
@@ -310,23 +310,29 @@ export function extractMeshShapeKeys(
 
 /**
  * Computes per-vertex top-4 normalized `JOINTS_0` (Uint16) and `WEIGHTS_0` (Float32)
- * matching an object's vertex group names to an armature's bone indices.
+ * matching an object's vertex group names to an armature's bone indices, compacting
+ * joint indices to ONLY the used deform bones (`usedBoneIndices`) so 2,000+ bone
+ * CloudRig/Rigify characters stay fast and compatible on every WebGL GPU!
  */
 export function computeVertexSkinData(
   rawMesh: RawMeshData,
   object: BlendObjectData,
   armature: BlendArmatureData,
-): { joints: Uint16Array; weights: Float32Array } | null {
+): { joints: Uint16Array; weights: Float32Array; usedBoneIndices: number[] } | null {
   if (!rawMesh.deformWeights || armature.bones.length === 0) return null;
 
   const boneIndexByName = new Map<string, number>();
   armature.bones.forEach((b, idx) => boneIndexByName.set(b.name, idx));
 
-  const groupToBone = new Int32Array(Math.max(1, object.vertexGroupNames.length));
+  const vgNames =
+    object.vertexGroupNames.length > 0
+      ? object.vertexGroupNames
+      : rawMesh.vertexGroupNames ?? [];
+  const groupToBone = new Int32Array(Math.max(1, vgNames.length));
   groupToBone.fill(-1);
   let matchedGroups = 0;
-  for (let i = 0; i < object.vertexGroupNames.length; i++) {
-    const bi = boneIndexByName.get(object.vertexGroupNames[i]);
+  for (let i = 0; i < vgNames.length; i++) {
+    const bi = boneIndexByName.get(vgNames[i]);
     if (bi !== undefined) {
       groupToBone[i] = bi;
       matchedGroups++;
@@ -338,11 +344,24 @@ export function computeVertexSkinData(
   const joints = new Uint16Array(totVert * 4);
   const weights = new Float32Array(totVert * 4);
 
+  // Compact mapping: armatureBoneIdx -> localJointIdx (0..usedBoneIndices.length-1)
+  const usedBoneIndices: number[] = [];
+  const localByArmBone = new Map<number, number>();
+  const getLocalJoint = (armBoneIdx: number): number => {
+    let loc = localByArmBone.get(armBoneIdx);
+    if (loc === undefined) {
+      loc = usedBoneIndices.length;
+      usedBoneIndices.push(armBoneIdx);
+      localByArmBone.set(armBoneIdx, loc);
+    }
+    return loc;
+  };
+
   for (let v = 0; v < totVert; v++) {
     const entries = rawMesh.deformWeights[v];
     if (!entries || entries.length === 0) {
       // Fallback: bind cleanly to root bone with weight 1.0 (glTF spec requires sum == 1)
-      joints[v * 4] = 0;
+      joints[v * 4] = getLocalJoint(0);
       weights[v * 4] = 1;
       continue;
     }
@@ -356,7 +375,7 @@ export function computeVertexSkinData(
     }
 
     if (mapped.length === 0) {
-      joints[v * 4] = 0;
+      joints[v * 4] = getLocalJoint(0);
       weights[v * 4] = 1;
       continue;
     }
@@ -368,27 +387,31 @@ export function computeVertexSkinData(
     const invSum = sum > 1e-8 ? 1 / sum : 1;
 
     for (let k = 0; k < top.length; k++) {
-      joints[v * 4 + k] = top[k].bone;
+      joints[v * 4 + k] = getLocalJoint(top[k].bone);
       weights[v * 4 + k] = top[k].w * invSum;
     }
   }
 
-  return { joints, weights };
+  return { joints, weights, usedBoneIndices };
 }
 
 /**
- * Computes glTF 2.0 `inverseBindMatrices` (`Float32Array` of `bones.length * 16`)
+ * Computes glTF 2.0 `inverseBindMatrices` (`Float32Array` of `count * 16`)
  * in glTF Y-up space: `IBM_gltf_j = C * (inv(armWorldB * bone.armMatB) * meshWorldB) * C^-1`.
  */
 export function computeInverseBindMatricesGltf(
   armature: BlendArmatureData,
   meshWorldBlender: readonly number[],
   armWorldBlender: readonly number[],
+  boneIndices?: readonly number[],
 ): Float32Array {
-  const out = new Float32Array(armature.bones.length * 16);
+  const count = boneIndices ? boneIndices.length : armature.bones.length;
+  const out = new Float32Array(count * 16);
 
-  for (let i = 0; i < armature.bones.length; i++) {
-    const bone = armature.bones[i];
+  for (let i = 0; i < count; i++) {
+    const boneIdx = boneIndices ? boneIndices[i] : i;
+    const bone = armature.bones[boneIdx];
+    if (!bone) continue;
     const jointWorldB = mat4Multiply(armWorldBlender, bone.armMatrixBlender);
     const invJointB = mat4Invert(jointWorldB) ?? mat4Identity();
     const ibmBlender = mat4Multiply(invJointB, meshWorldBlender);

@@ -9,6 +9,16 @@ const repoRoot = path.resolve(__dirname, '../..');
 
 const LOCAL_DEMO_BLENDS = [
   {
+    key: 'rain',
+    file: 'rain_v3.4.blend',
+    label: 'Rain v3.4 Character Rig (Blender 5.02 · 18 Skinned Meshes & 19 Actions)',
+  },
+  {
+    key: 'moss',
+    file: 'tree_leaves_moss_geo-nodes-demo.blend',
+    label: 'Oak Tree, Leaves & Moss (Blender 3.0 · GeoNodes & Surface Nets)',
+  },
+  {
     key: 'fluid',
     file: 'fluid-simulation_flip_vs_apic_solver.blend',
     label: 'Liquid FLIP vs APIC (Blender 2.92 · Fluid Solver)',
