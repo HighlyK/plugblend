@@ -224,11 +224,45 @@ export function applyBlenderWorld(
   const envRes = buildWorldBranch(world.environment, imagesById, renderer, tracker);
   if (envRes.envMap) {
     threeScene.environment = envRes.envMap;
-    threeScene.environmentIntensity = world.environment.strength;
+    // Three.js Preetham Sky PMREM is SDR-clamped (~3x dimmer than Cycles physical Nishita Sky radiance)
+    threeScene.environmentIntensity =
+      world.environment.kind === 'sky'
+        ? Math.max(0.45, Math.min(2.2, world.environment.strength * 3.0))
+        : world.environment.strength;
     if (world.environment.rotationEuler) {
       const [rx, ry, rz] = world.environment.rotationEuler;
       threeScene.environmentRotation.set(rx, rz, -ry);
     }
+  }
+
+  // Cycles Nishita/Preetham Sky with sunDisc emits a physical directional sun that PMREM clips;
+  // add a matching directional sun light so sky-lit scenes receive warm solar key illumination.
+  if (world.environment.kind === 'sky' && world.environment.sky && world.environment.sky.sunDisc !== false) {
+    const sky = world.environment.sky;
+    const [bx, by, bz] = sky.sunDirection;
+    const elev = Math.max(0, Math.min(Math.PI * 0.5, sky.sunElevation ?? 0.35));
+    const elevT = Math.min(1, elev / (Math.PI * 0.25));
+    const sunColor = new THREE.Color().setRGB(
+      1.0,
+      0.86 + 0.12 * elevT,
+      0.70 + 0.25 * elevT,
+      THREE.LinearSRGBColorSpace,
+    );
+    const sunInt = Math.min(
+      3.5,
+      Math.max(0.25, world.environment.strength * Math.max(0.1, sky.sunIntensity ?? 1.0) * 18.0),
+    );
+    const sunLight = new THREE.DirectionalLight(sunColor, sunInt);
+    sunLight.name = '__PlugBlendNishitaSun__';
+    sunLight.position.set(bx, bz, -by).normalize().multiplyScalar(25);
+    sunLight.target.position.set(0, 0, 0);
+    threeScene.add(sunLight);
+    threeScene.add(sunLight.target);
+    tracker.trackCallback(() => {
+      threeScene.remove(sunLight);
+      threeScene.remove(sunLight.target);
+      sunLight.dispose();
+    });
   }
 
   if (world.hasLightPathSplit && world.cameraBackground) {

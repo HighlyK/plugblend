@@ -44,6 +44,7 @@ import { extractCollectionInstances } from './collections.js';
 import { extractConstraints } from './constraints.js';
 import { extractCurvesAndText } from './curves.js';
 import { extractSceneFluidSimulations } from './fluid.js';
+import { extractHairCurvesAsMeshes } from './hair-curves.js';
 import {
   openBlendByteSourceAsync,
   openBlendByteSourceSync,
@@ -56,7 +57,12 @@ import { extractLights } from './lights.js';
 import { extractMaterials } from './materials.js';
 import { evaluateObjectModifiers } from './modifiers.js';
 import { extractPhysics } from './physics.js';
-import { computeInverseBindMatricesGltf, computeVertexSkinData, extractArmatures } from './rigging.js';
+import {
+  computeInverseBindMatricesGltf,
+  computePosedBoneLocalMatricesBlender,
+  computeVertexSkinData,
+  extractArmatures,
+} from './rigging.js';
 import { extractObjects, extractScenes } from './scene.js';
 import { parseSdna, readBlockStruct, readPointerStruct } from './sdna.js';
 import { detachCompact } from './transferable.js';
@@ -275,6 +281,15 @@ export async function parseBlendScene(
           );
         if (needsDeform) deformMeshAddrs.add(obj.dataAddress);
       }
+      if (obj.type === 'CURVES' && obj.dataAddress !== 0n) {
+        const cvReader = readPointerStruct(file, obj.dataAddress, 'Curves');
+        const surfPtr = cvReader?.ptr('surface') ?? 0n;
+        const surfObj = surfPtr !== 0n ? objectsMap.get(surfPtr) : undefined;
+        if (surfObj && surfObj.type === 'MESH' && surfObj.dataAddress !== 0n) {
+          neededMeshAddrs.add(surfObj.dataAddress);
+          deformMeshAddrs.add(surfObj.dataAddress);
+        }
+      }
     }
     // Include any mesh referenced by particle systems or geo node trees on active objects
     if (source.isPaged) {
@@ -300,7 +315,8 @@ export async function parseBlendScene(
       }
     }
 
-    // Determine referenced images (materials + worlds + procedural shader image nodes)
+    // Determine referenced images (materials + worlds + REACHABLE procedural shader image nodes only!)
+    // Walking backwards from `outputNodeId` skips disconnected/unused texture blocks (e.g. 19MB backup PNGs).
     const referencedImages = new Set<bigint>();
     for (const mat of materialsMap.values()) {
       if (mat.baseColorTexture) referencedImages.add(mat.baseColorTexture);
@@ -310,8 +326,32 @@ export async function parseBlendScene(
       if (mat.occlusionTexture) referencedImages.add(mat.occlusionTexture);
       if (mat.emissiveTexture) referencedImages.add(mat.emissiveTexture);
       if (mat.proceduralShader) {
-        for (const n of mat.proceduralShader.nodes) {
-          if (n.imageAddress) {
+        const ps = mat.proceduralShader;
+        const reachableIds = new Set<string>();
+        const inbound = new Map<string, string[]>();
+        for (const lk of ps.links) {
+          let arr = inbound.get(lk.toNode);
+          if (!arr) {
+            arr = [];
+            inbound.set(lk.toNode, arr);
+          }
+          arr.push(lk.fromNode);
+        }
+        const walkIds = (nid: string) => {
+          if (reachableIds.has(nid)) return;
+          reachableIds.add(nid);
+          const srcs = inbound.get(nid);
+          if (srcs) {
+            for (const s of srcs) walkIds(s);
+          }
+        };
+        if (ps.outputNodeId) {
+          walkIds(ps.outputNodeId);
+        } else {
+          for (const n of ps.nodes) reachableIds.add(n.id);
+        }
+        for (const n of ps.nodes) {
+          if (n.imageAddress && reachableIds.has(n.id)) {
             try {
               referencedImages.add(BigInt(`0x${n.imageAddress}`));
             } catch {
@@ -476,6 +516,28 @@ export async function parseBlendScene(
           objectMeshesMap.set(obj.address, buildMeshFromRaw(finalRaw, skinData));
         } else if (!meshesMap.has(raw.address)) {
           meshesMap.set(raw.address, buildMeshFromRaw(raw, null));
+        }
+      }
+    }
+
+    // Evaluate Blender 3.3–5.3+ new-gen `CV` (`Curves`) hair/fur systems with density masks & posed Surface Deform
+    if (tessellateCurves && (file.blocksByCode.get('CV')?.length ?? 0) > 0) {
+      const hairMeshes = extractHairCurvesAsMeshes(
+        file,
+        objectsMap,
+        rawMeshes,
+        armaturesMap,
+        materialsMap,
+        activeObjAddrs,
+        includeHidden,
+      );
+      for (const [objAddr, hairMesh] of hairMeshes.entries()) {
+        objectMeshesMap.set(objAddr, hairMesh);
+        const hObj = objectsMap.get(objAddr);
+        if (hObj) {
+          for (const m of hObj.modifiers) {
+            if (m.evaluated) evaluatedModifierCount++;
+          }
         }
       }
     }
@@ -687,21 +749,39 @@ export async function parseBlendScene(
     }
 
     const armatureIdByAddr = new Map<bigint, number>();
+    const armatureIdByObjAddr = new Map<bigint, number>();
     const parsedArmatures: ParsedArmature[] = [];
-    for (const arm of armaturesMap.values()) {
+    const buildParsedArmature = (
+      arm: (typeof armaturesMap extends Map<bigint, infer V> ? V : never),
+      poseChannels?: Map<string, import('../core/types.js').BlendPoseChannelData>,
+    ): number => {
       const id = parsedArmatures.length;
-      armatureIdByAddr.set(arm.address, id);
       const idxByName = new Map<string, number>();
       arm.bones.forEach((b, i) => idxByName.set(b.name, i));
+      const localMats = computePosedBoneLocalMatricesBlender(arm, poseChannels);
       parsedArmatures.push({
         id,
         name: arm.name,
-        bones: arm.bones.map((b) => ({
+        bones: arm.bones.map((b, i) => ({
           name: b.name,
           parentIndex: b.parentName !== null ? (idxByName.get(b.parentName) ?? -1) : -1,
-          localMatrixYUp: new Float32Array(blenderMatrixToYUp(b.localMatrixBlender)),
+          localMatrixYUp: new Float32Array(blenderMatrixToYUp(localMats[i])),
         })),
       });
+      return id;
+    };
+    for (const obj of objectsMap.values()) {
+      if (obj.type !== 'ARMATURE' || obj.dataAddress === 0n) continue;
+      const arm = armaturesMap.get(obj.dataAddress);
+      if (!arm) continue;
+      const id = buildParsedArmature(arm, obj.poseChannels);
+      armatureIdByObjAddr.set(obj.address, id);
+      if (!armatureIdByAddr.has(arm.address)) armatureIdByAddr.set(arm.address, id);
+    }
+    for (const arm of armaturesMap.values()) {
+      if (!armatureIdByAddr.has(arm.address)) {
+        armatureIdByAddr.set(arm.address, buildParsedArmature(arm));
+      }
     }
 
     const parsedMeshIdByKey = new Map<string, number>();
@@ -850,7 +930,7 @@ export async function parseBlendScene(
         let materialIds: (number | null)[] = [];
         let skin: ParsedSceneNode['skin'] = null;
 
-        if (obj.type === 'MESH' || obj.type === 'CURVE' || obj.type === 'FONT') {
+        if (obj.type === 'MESH' || obj.type === 'CURVE' || obj.type === 'CURVES' || obj.type === 'FONT') {
           const evalMesh = objectMeshesMap.get(obj.address) ?? meshesMap.get(obj.dataAddress);
           if (evalMesh && evalMesh.primitives.length > 0) {
             const cacheKey = objectMeshesMap.has(obj.address)
@@ -862,7 +942,9 @@ export async function parseBlendScene(
             if (evalMesh.hasSkinning && obj.armatureAddress !== 0n && sceneObjSet.has(obj.armatureAddress)) {
               const armObj = objectsMap.get(obj.armatureAddress);
               const armData = armObj ? armaturesMap.get(armObj.dataAddress) : undefined;
-              const armId = armData ? armatureIdByAddr.get(armData.address) : undefined;
+              const armId = armObj
+                ? (armatureIdByObjAddr.get(armObj.address) ?? (armData ? armatureIdByAddr.get(armData.address) : undefined))
+                : undefined;
               const armNodeId = nodeIdByObjAddr.get(obj.armatureAddress);
               if (armObj && armData && armId !== undefined && armNodeId !== undefined) {
                 const usedBones = skinBoneIndicesByObjAddr.get(obj.address);
@@ -892,7 +974,9 @@ export async function parseBlendScene(
           materialIds,
           cameraId: isCamera ? (cameraIdByAddr.get(obj.dataAddress) ?? null) : null,
           lightId: isLight ? (lightIdByAddr.get(obj.dataAddress) ?? null) : null,
-          armatureId: isArmature ? (armatureIdByAddr.get(obj.dataAddress) ?? null) : null,
+          armatureId: isArmature
+            ? (armatureIdByObjAddr.get(obj.address) ?? armatureIdByAddr.get(obj.dataAddress) ?? null)
+            : null,
           skin,
           collections: obj.collections,
           modifiers: obj.modifiers,

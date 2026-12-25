@@ -479,7 +479,15 @@ export class MaterialBuilder {
       metalness = 1.0;
     }
 
-    const isBlendTransparent = pm.alphaMode === 'BLEND' || pm.baseColorFactor[3] < 0.999;
+    const isGlassOrRefraction =
+      pm.nodeTypes.includes('ShaderNodeBsdfGlass') ||
+      pm.nodeTypes.includes('ShaderNodeBsdfRefraction');
+    const isBlendTransparent =
+      pm.alphaMode === 'BLEND' || pm.baseColorFactor[3] < 0.999 || isGlassOrRefraction;
+    // Avoid Three.js's full-scene second transmission render pass on Fresnel Glass/Refraction shaders
+    // (e.g. eye corneas & thin glass) or already-transparent blend materials; our Fresnel glass shader
+    // renders crystal-clear transparency + gleaming specular catchlights in a single GPU pass!
+    const useTransmissionPass = pm.transmissionFactor > 0.001 && !isGlassOrRefraction && !isBlendTransparent;
     const commonParams: THREE.MeshStandardMaterialParameters = {
       name: pm.name,
       color,
@@ -490,7 +498,7 @@ export class MaterialBuilder {
       side: pm.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
       transparent: isBlendTransparent,
       depthWrite: !isBlendTransparent,
-      opacity: pm.baseColorFactor[3],
+      opacity: isGlassOrRefraction ? Math.min(pm.baseColorFactor[3], 0.16) : pm.baseColorFactor[3],
       alphaTest: pm.alphaMode === 'MASK' ? pm.alphaCutoff : 0,
     };
     if (baseTex) commonParams.map = baseTex;
@@ -513,11 +521,11 @@ export class MaterialBuilder {
     let mat: THREE.Material = needsPhysical
       ? new THREE.MeshPhysicalMaterial({
           ...commonParams,
-          transmission: pm.transmissionFactor,
+          transmission: useTransmissionPass ? pm.transmissionFactor : 0,
           ior: pm.ior,
-          clearcoat: pm.clearcoatFactor,
-          clearcoatRoughness: pm.clearcoatRoughness,
-          specularIntensity: pm.specularFactor * 2.0,
+          clearcoat: isGlassOrRefraction ? Math.max(pm.clearcoatFactor, 1.0) : pm.clearcoatFactor,
+          clearcoatRoughness: isGlassOrRefraction ? Math.min(0.04, pm.roughnessFactor) : pm.clearcoatRoughness,
+          specularIntensity: isGlassOrRefraction ? 1.0 : pm.specularFactor * 2.0,
         })
       : new THREE.MeshStandardMaterial(commonParams);
 

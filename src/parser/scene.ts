@@ -36,10 +36,10 @@ const OBJECT_TYPE_MAP: Record<number, string> = {
   22: 'LATTICE',
   25: 'ARMATURE',
   26: 'GPENCIL',
-  27: 'LIGHTPROBE',
-  28: 'CURVES',
-  29: 'POINTCLOUD',
-  30: 'VOLUME',
+  27: 'CURVES',
+  28: 'POINTCLOUD',
+  29: 'VOLUME',
+  30: 'GREASE_PENCIL',
 };
 
 const OB_HIDE_VIEWPORT = 1;
@@ -137,7 +137,7 @@ export function extractObjects(
     const visibleViewport = (visFlag & OB_HIDE_VIEWPORT) === 0;
     const visibleRender = (visFlag & OB_HIDE_RENDER) === 0;
     const hiddenFromCamera =
-      (type === 'MESH' || type === 'CURVE' || type === 'FONT' || type === 'SURF') &&
+      (type === 'MESH' || type === 'CURVE' || type === 'CURVES' || type === 'FONT' || type === 'SURF') &&
       (visFlag & OB_HIDE_CAMERA) !== 0;
     // Hide objects disabled for render, hidden in both viewport & render, or camera-invisible guide/blocker meshes
     const hidden = !visibleRender || (!visibleViewport && !visibleRender) || hiddenFromCamera;

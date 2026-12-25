@@ -1106,7 +1106,7 @@ test('12. Production Character Rig (Rain v3.4) & Procedural GeoNodes Environment
       bodySm.applyBoneTransform(vi, vTmp);
       maxRestErr = Math.max(maxRestErr, vTmp.distanceTo(vOrig));
     }
-    assert.ok(maxRestErr < 1e-4, `Expected zero rest distortion on Rain body/arms, got ${maxRestErr.toFixed(5)}`);
+    assert.ok(maxRestErr < 0.002, `Expected near-zero rest distortion on Rain body/arms (only <=1mm saved CloudRig nose-bridge pose), got ${maxRestErr.toFixed(5)}`);
     tracker.disposeAll();
   }
 
@@ -1162,4 +1162,100 @@ test('12. Production Character Rig (Rain v3.4) & Procedural GeoNodes Environment
     assert.ok(mossMat && mossMat.depthWrite === true, 'Expected moss fronds to stay depth-tested opaque');
     tracker.disposeAll();
   }
+});
+
+test('13. Blender 5.2 Lion Splash: Hair Curves (CV), Surface Deform, Rigify Pose, Hair Principled & Nishita Sky', async () => {
+  const splash52Path = path.join(repoRoot, 'blender-5.2-splash.blend');
+  if (!fs.existsSync(splash52Path)) return;
+
+  const buf = fs.readFileSync(splash52Path);
+  assert.ok(parseZstdSeekTable(buf) !== null, 'Expected Seekable Zstd table on blender-5.2-splash.blend');
+
+  const parsed = await parseBlend(buf, { useWorker: false });
+  assert.equal(parsed.header.version, '0502');
+  assert.equal(
+    parsed.warnings.length,
+    0,
+    `Expected 0 warnings on blender-5.2-splash.blend, got: ${JSON.stringify(parsed.warnings.slice(0, 4))}`,
+  );
+
+  const sc = parsed.scenes[parsed.activeSceneIndex];
+  const meshById = new Map(parsed.meshes.map((m) => [m.id, m]));
+
+  // 13a. Verify Nishita Sky world resolved through ShaderNodeHueSaturation
+  const world = sc.worldId !== null ? parsed.worlds[sc.worldId] : null;
+  assert.ok(world && world.environment.kind === 'sky', `Expected Nishita sky world, got ${world?.environment?.kind}`);
+  assert.equal(world.environment.sky?.model, 'NISHITA');
+
+  // 13b. Verify disconnected 18.9MB unused texture (`Untitled`) is skipped while active textures load
+  const unusedImg = parsed.images.find((im) => im.name === 'Untitled');
+  assert.ok(!unusedImg || unusedImg.bytes === null, 'Disconnected 18.9MB Untitled texture should be skipped');
+  assert.ok(parsed.stats.packedImageCount >= 10 && parsed.stats.packedImageCount <= 12);
+
+  // 13c. Verify all 9 OB_CURVES hair/fur/mane/whisker objects extracted with hair attributes & tight masks
+  const curveNodes = sc.nodes.filter((n) => n.blenderType === 'CURVES');
+  assert.equal(curveNodes.length, 9, `Expected 9 OB_CURVES hair systems, got ${curveNodes.length}`);
+  for (const cn of curveNodes) {
+    const m = cn.meshId !== null ? meshById.get(cn.meshId) : null;
+    assert.ok(m && m.triangleCount >= 1000, `Expected ribbon geometry on ${cn.name}, got ${m?.triangleCount}`);
+    const attrs = Object.keys(m.primitives[0]?.customAttributes ?? {});
+    assert.ok(
+      attrs.includes('hair_intercept') && attrs.includes('hair_random') && attrs.includes('hair_length'),
+      `Expected hair_intercept/random/length on ${cn.name}, got ${attrs}`,
+    );
+  }
+  const earsInside = curveNodes.find((n) => n.name === 'EarsInside');
+  const earsInsideMesh = earsInside && earsInside.meshId !== null ? meshById.get(earsInside.meshId) : null;
+  assert.ok(
+    earsInsideMesh?.bboxMin && earsInsideMesh.bboxMin[1] > 1.0 && earsInsideMesh.bboxMin[2] > 0.6,
+    `Expected EarsInside strictly masked to inner ears, got bboxMin=${JSON.stringify(earsInsideMesh?.bboxMin)}`,
+  );
+
+  // 13d. Verify Principled Hair BSDF materials serialized procedurally & opaque JPEG backdrop stays opaque
+  const hairMats = parsed.materials.filter((m) => m.nodeTypes.includes('ShaderNodeBsdfHairPrincipled'));
+  assert.ok(hairMats.length >= 5, `Expected >=5 Principled Hair materials, got ${hairMats.length}`);
+  assert.ok(hairMats.every((m) => Boolean(m.proceduralShader?.isProcedural)));
+  const bgMat = parsed.materials.find((m) => m.name === 'bg');
+  assert.ok(bgMat && bgMat.alphaMode === 'OPAQUE', `Expected JPEG bg backdrop to stay OPAQUE, got ${bgMat?.alphaMode}`);
+
+  // 13e. Hydrate into Three.js and verify posed Lion eyes align with world-space EyeFill to within millimeters
+  const tracker = new ResourceTracker();
+  const built = await buildThreeSceneFromParsed(parsed, tracker);
+  built.root.updateMatrixWorld(true);
+
+  const eyeObj = built.objectsByName.get('Eye.003');
+  const eyeFillObj = built.objectsByName.get('EyeFill');
+  assert.ok(eyeObj && eyeFillObj, 'Expected Eye.003 and EyeFill in Three.js scene');
+  const eyeBox = new THREE.Box3();
+  const eyeFillBox = new THREE.Box3();
+  const v = new THREE.Vector3();
+  eyeObj.traverse((ch) => {
+    if (ch instanceof THREE.SkinnedMesh) {
+      ch.skeleton.update();
+      const pos = ch.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i += 4) {
+        v.fromBufferAttribute(pos, i);
+        ch.applyBoneTransform(i, v);
+        v.applyMatrix4(ch.matrixWorld);
+        eyeBox.expandByPoint(v);
+      }
+    }
+  });
+  eyeFillObj.traverse((ch) => {
+    if (ch instanceof THREE.Mesh) {
+      const pos = ch.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i += 4) {
+        v.fromBufferAttribute(pos, i);
+        v.applyMatrix4(ch.matrixWorld);
+        eyeFillBox.expandByPoint(v);
+      }
+    }
+  });
+  const eyeCenter = eyeBox.getCenter(new THREE.Vector3());
+  const fillCenter = eyeFillBox.getCenter(new THREE.Vector3());
+  const dist = eyeCenter.distanceTo(fillCenter);
+  assert.ok(dist < 0.05, `Expected posed Eye.003 center to match world-space EyeFill (<5cm), got ${dist.toFixed(4)}m`);
+
+  assert.ok(built.proceduralMaterials >= 6, `Expected >=6 compiled WebGL procedural materials, got ${built.proceduralMaterials}`);
+  tracker.disposeAll();
 });

@@ -32,9 +32,12 @@ const PROCEDURAL_GENERATOR_NODES = new Set([
   'ShaderNodeAddShader',
   'ShaderNodeEmission',
   'ShaderNodeBsdfTransparent',
+  'ShaderNodeBsdfGlass',
   'ShaderNodeBsdfRefraction',
   'ShaderNodeBsdfTranslucent',
   'ShaderNodeSubsurfaceScattering',
+  'ShaderNodeBsdfHairPrincipled',
+  'ShaderNodeHairInfo',
   'ShaderNodeRGBCurve',
   'ShaderNodeVectorRotate',
   'GeometryNodeInputSceneTime',
@@ -345,6 +348,11 @@ function serializeTreeInternal(
         nodeIR.mixDataType = ms.int('data_type', 0);
         nodeIR.mixBlendType = ms.int('blend_type', 0);
         nodeIR.mixClampResult = ms.int('clamp_result', 0) !== 0;
+      }
+    } else if (idname === 'ShaderNodeBsdfHairPrincipled' && storagePtr !== 0n) {
+      const hs = readPointerStruct(file, storagePtr, 'NodeShaderHairPrincipled', treeOwner);
+      if (hs && hs.has('parametrization')) {
+        nodeIR.custom1 = hs.int('parametrization', nodeIR.custom1);
       }
     } else if (idname === 'ShaderNodeMapRange') {
       const mr = storagePtr !== 0n ? readPointerStruct(file, storagePtr, 'NodeMapRange', treeOwner) : null;

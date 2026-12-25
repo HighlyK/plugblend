@@ -911,9 +911,24 @@ function evaluateShaderTree(
       if (alpha.value !== null && alpha.value < 0.999) {
         mat.baseColorFactor[3] = clamp01(alpha.value);
         if (mat.alphaMode === 'OPAQUE') mat.alphaMode = 'BLEND';
-      } else if (alphaSock && linkByToSocket.has(alphaSock.address) && mat.alphaMode === 'OPAQUE') {
-        // Cycles renders linked Alpha (e.g. PNG alpha cards like `birds1.png`) even when EEVEE blend_method=OPAQUE
-        mat.alphaMode = 'BLEND';
+      } else if (alphaSock && linkByToSocket.has(alphaSock.address)) {
+        // Cycles renders linked Alpha (e.g. PNG alpha cards like `birds1.png`) even when EEVEE blend_method=OPAQUE;
+        // conversely, opaque JPEG planes (e.g. Images-as-Planes `.jpg` backdrops whose Alpha output is always 1.0)
+        // stay strictly OPAQUE so depth testing never glitches behind transparent objects.
+        const alphaImg = alpha.texture ? images.get(alpha.texture) : undefined;
+        const isOpaqueJpeg = Boolean(
+          alphaImg &&
+            (alphaImg.mimeType === 'image/jpeg' || /\.jpe?g$/i.test(alphaImg.filepath || alphaImg.name)),
+        );
+        if (isOpaqueJpeg) {
+          mat.alphaMode = 'OPAQUE';
+        } else if (mat.alphaMode === 'OPAQUE') {
+          mat.alphaMode = 'BLEND';
+        }
+      } else {
+        // Blender 4.2–5.x defaults `blend_method = 5` (Dithered) even on 100% opaque materials.
+        // If Principled BSDF has unlinked Alpha = 1.0, keep it strictly OPAQUE.
+        mat.alphaMode = 'OPAQUE';
       }
 
       const emission = evalColorSocket(findInput(node, ['Emission Color', 'Emission']));
@@ -1108,6 +1123,49 @@ function evaluateShaderTree(
       }
       mat.metallicFactor = 0;
       mat.roughnessFactor = node.idname === 'ShaderNodeBsdfTranslucent' ? 0.72 : 0.65;
+      return;
+    }
+
+    if (node.idname === 'ShaderNodeBsdfHairPrincipled') {
+      const stor =
+        node.storagePointer !== 0n
+          ? readPointerStruct(file, node.storagePointer, 'NodeShaderHairPrincipled', tree.ownerAddress)
+          : null;
+      const param = stor?.int('parametrization', node.custom1) ?? node.custom1;
+      const col = evalColorSocket(findInput(node, ['Color']));
+      const rough = evalScalarSocket(findInput(node, ['Roughness']));
+      mat.missingExternalTextures.push(...col.missingPaths);
+
+      if (param === 1) {
+        // Melanin concentration -> Chiang 2016 physically based hair color fallback
+        const mel = Math.max(0, Math.min(1, evalScalarSocket(findInput(node, ['Melanin'])).value ?? 0.5));
+        const red = Math.max(0, Math.min(1, evalScalarSocket(findInput(node, ['Melanin Redness'])).value ?? 0.5));
+        const tint = evalColorSocket(findInput(node, ['Tint'])).color ?? [1, 1, 1, 1];
+        const m2 = mel * mel * 2.2;
+        const ar = 0.419 * (1 - red) + 0.187 * red;
+        const ag = 0.697 * (1 - red) + 0.400 * red;
+        const ab = 1.370 * (1 - red) + 1.050 * red;
+        mat.baseColorFactor = [
+          clamp01(Math.exp(-m2 * ar) * tint[0]),
+          clamp01(Math.exp(-m2 * ag) * tint[1]),
+          clamp01(Math.exp(-m2 * ab) * tint[2]),
+          1.0,
+        ];
+      } else if (col.texture) {
+        mat.baseColorTexture = col.texture;
+        mat.baseColorTransform = col.transform;
+        mat.baseColorFactor = [1, 1, 1, 1];
+      } else if (col.color) {
+        mat.baseColorFactor = [
+          clamp01(col.color[0]),
+          clamp01(col.color[1]),
+          clamp01(col.color[2]),
+          1.0,
+        ];
+      }
+      mat.metallicFactor = 0;
+      mat.roughnessFactor = clamp01(rough.value ?? 0.38);
+      mat.doubleSided = true;
       return;
     }
 

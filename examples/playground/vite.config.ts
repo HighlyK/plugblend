@@ -9,6 +9,11 @@ const repoRoot = path.resolve(__dirname, '../..');
 
 const LOCAL_DEMO_BLENDS = [
   {
+    key: 'splash52',
+    file: 'blender-5.2-splash.blend',
+    label: 'Blender 5.2 Lion Splash (135MB · 9 Hair Curve Fur Systems & Rigify Pose)',
+  },
+  {
     key: 'rain',
     file: 'rain_v3.4.blend',
     label: 'Rain v3.4 Character Rig (Blender 5.02 · 18 Skinned Meshes & 19 Actions)',

@@ -7,6 +7,7 @@ import {
 } from '../utils/math.js';
 import { evaluateGeometryNodesGraph } from './geonodes.js';
 import { readBlockStruct, readPointerStruct, resolveBlock, type StructReader } from './sdna.js';
+import { decodeTiffRgba } from './tiff.js';
 import type {
   BlendFile,
   BlendMaterialData,
@@ -894,13 +895,13 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
     edgePtY: number;
     edgePtZ: number;
   }
-  const edgeMap = new Map<string, EdgeRec>();
+  const edgeMap = new Map<number, EdgeRec>();
   const edges: EdgeRec[] = [];
 
   const getEdge = (a: number, b: number): EdgeRec => {
     const lo = a < b ? a : b;
     const hi = a < b ? b : a;
-    const key = `${lo}:${hi}`;
+    const key = lo * 4_194_304 + hi;
     let e = edgeMap.get(key);
     if (!e) {
       const mx = 0.5 * (positionsBlender[lo * 3] + positionsBlender[hi * 3]);
@@ -1054,10 +1055,6 @@ function subdivideOnce(mesh: RawMeshData, simple: boolean): RawMeshData {
       for (const [groupIndex, wSum] of accum.entries()) {
         const w = wSum * inv;
         if (w > 1e-5) out.push({ groupIndex, weight: w });
-      }
-      if (out.length > 8) {
-        out.sort((a, b) => b.weight - a.weight);
-        out.length = 8;
       }
       return out;
     };
@@ -1283,6 +1280,8 @@ function noise3D(x: number, y: number, z: number): number {
 
 /**
  * Pure-TS Displace Modifier (`DisplaceModifierData`).
+ * Supports constant uniform displacement, procedural noise textures, AND packed
+ * 8/16-bit TIFF image displacement maps sampled by vertex UV (`TEX_IMAGE = 8`).
  */
 function applyDisplaceModifier(
   file: BlendFile,
@@ -1299,6 +1298,47 @@ function applyDisplaceModifier(
 
   const texAddr = mod.ptr('texture');
   const texReader = texAddr !== 0n ? readPointerStruct(file, texAddr, 'Tex') : null;
+  const texType = texReader ? texReader.int('type', 0) : 0;
+
+  // Handle `TEX_IMAGE` (type === 8): decode packed TIFF displacement maps accurately via UV
+  // instead of corrupting sculpted geometry with fake procedural Perlin noise!
+  let dispImg: { width: number; height: number; data: Uint8Array } | null = null;
+  let vertUVs: Float32Array | null = null;
+  if (texReader && texType === 8) {
+    const imaAddr = texReader.ptr('ima');
+    const ima = imaAddr !== 0n ? readPointerStruct(file, imaAddr, 'Image') : null;
+    const pfAddr = ima ? ima.ptr('packedfile') : 0n;
+    const pf = pfAddr !== 0n && ima ? readPointerStruct(file, pfAddr, 'PackedFile', ima.ownerAddress) : null;
+    const pfSize = pf ? pf.int('size', 0) : 0;
+    const pfData = pf ? pf.ptr('data') : 0n;
+    if (ima && pfSize > 16 && pfData !== 0n) {
+      const dataBlk = resolveBlock(file, pfData, ima.ownerAddress);
+      if (dataBlk && dataBlk.size >= pfSize) {
+        const hdr = file.source.readBytes(dataBlk.dataOffset, Math.min(4, pfSize));
+        const isTiff =
+          (hdr[0] === 0x49 && hdr[1] === 0x49 && hdr[2] === 0x2a && hdr[3] === 0x00) ||
+          (hdr[0] === 0x4d && hdr[1] === 0x4d && hdr[2] === 0x00 && hdr[3] === 0x2a);
+        if (isTiff) {
+          const rawBytes = file.source.readBytes(dataBlk.dataOffset, pfSize);
+          dispImg = decodeTiffRgba(rawBytes, 512);
+        }
+      }
+    }
+    if (!dispImg || !mesh.loopUVsBlender) {
+      // Non-TIFF or unpacked displacement image: preserve sculpted base geometry cleanly
+      return mesh;
+    }
+    vertUVs = new Float32Array(mesh.totVert * 2);
+    const seen = new Uint8Array(mesh.totVert);
+    for (let l = 0; l < mesh.totLoop; l++) {
+      const vi = mesh.loopVerts[l];
+      if (vi < 0 || vi >= mesh.totVert || seen[vi]) continue;
+      seen[vi] = 1;
+      vertUVs[vi * 2] = mesh.loopUVsBlender[l * 2];
+      vertUVs[vi * 2 + 1] = mesh.loopUVsBlender[l * 2 + 1];
+    }
+  }
+
   const noiseScale = texReader ? Math.max(0.01, texReader.float('noisesize', 0.25)) : 0.5;
   const freq = 1.0 / noiseScale;
 
@@ -1310,9 +1350,18 @@ function applyDisplaceModifier(
     const x = mesh.positionsBlender[v * 3];
     const y = mesh.positionsBlender[v * 3 + 1];
     const z = mesh.positionsBlender[v * 3 + 2];
-    const sample = texReader
-      ? noise3D(x * freq, y * freq, z * freq)
-      : 1.0; // constant uniform offset when no texture assigned (matches Blender!)
+    let sample: number;
+    if (dispImg && vertUVs) {
+      const u = ((vertUVs[v * 2] % 1) + 1) % 1;
+      const vv = 1.0 - (((vertUVs[v * 2 + 1] % 1) + 1) % 1);
+      const px = Math.max(0, Math.min(dispImg.width - 1, Math.round(u * (dispImg.width - 1))));
+      const py = Math.max(0, Math.min(dispImg.height - 1, Math.round(vv * (dispImg.height - 1))));
+      sample = dispImg.data[(py * dispImg.width + px) * 4] / 255;
+    } else {
+      sample = texReader
+        ? noise3D(x * freq, y * freq, z * freq)
+        : 1.0; // constant uniform offset when no texture assigned (matches Blender!)
+    }
     const weight = vgMask ? vgMask[v] : 1.0;
     const delta = (sample - midlevel) * strength * weight;
 
@@ -2490,6 +2539,9 @@ export function evaluateObjectModifiers(
             evaluatedCount++;
             i++; // Skip the consumed BevelModifierData
           }
+        } else if (nodeGroupName.toLowerCase().includes('hair curve profile')) {
+          // Hair-curve-only profile modifier placed on a Mesh is a no-op in Blender
+          if (modInfo) modInfo.evaluated = true;
         } else {
           warnings.push({
             code: 'UNAPPLIED_MODIFIER',

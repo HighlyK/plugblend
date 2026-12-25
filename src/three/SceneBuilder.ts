@@ -166,7 +166,7 @@ function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light
       RectAreaLightUniformsLib.init();
       rectAreaLibInitialized = true;
     }
-    const areaIntensity = Math.min(4.5, Math.max(0.05, light.intensity * 0.3));
+    const areaIntensity = Math.min(14.0, Math.max(0.05, light.intensity * 0.85));
     const rect = new THREE.RectAreaLight(
       color,
       areaIntensity,
@@ -364,13 +364,14 @@ export async function buildThreeSceneFromParsed(
       } else {
         const isSkinned = Boolean(node.skin && meshData.hasSkinning);
         const isGeoNodesDynamic = geoNodesDynamicNames.has(node.name);
+        const isHairCurves = node.blenderType === 'CURVES';
         const isAnimatedOrCloth =
           excludedNodeIds.has(node.id) ||
           isGeoNodesDynamic ||
           meshData.shapeKeyNames.length > 0 ||
           node.modifiers.some((m) => m.name.toLowerCase().includes('cloth'));
 
-        if (streamingManager && !isSkinned && !isAnimatedOrCloth) {
+        if (streamingManager && !isSkinned && !isAnimatedOrCloth && !isHairCurves) {
           // Lightweight AABB proxy anchor — geometry & textures stream on demand when in camera frustum!
           const anchor = new THREE.Group();
           anchor.name = node.name;
@@ -383,7 +384,7 @@ export async function buildThreeSceneFromParsed(
           obj = anchor;
         } else {
           const builtPrims = geomOpt.getOrBuildMesh(meshData);
-          const allowLod = !isSkinned && !isAnimatedOrCloth && (lodBias < 0.96 || sceneTriScale < 0.96);
+          const allowLod = !isSkinned && !isAnimatedOrCloth && !isHairCurves && (lodBias < 0.96 || sceneTriScale < 0.96);
 
           if (builtPrims.length === 1 && !isGeoNodesDynamic) {
             const bp = builtPrims[0];
@@ -404,7 +405,7 @@ export async function buildThreeSceneFromParsed(
                 ? new THREE.SkinnedMesh(bp.geometry, mat)
                 : new THREE.Mesh(bp.geometry, mat);
               meshObj.name = node.name;
-              meshObj.castShadow = castShadows;
+              meshObj.castShadow = castShadows && !isHairCurves;
               meshObj.receiveShadow = castShadows;
               meshObj.frustumCulled = !isSkinned;
               if (bp.morphTargetNames.length > 0) {

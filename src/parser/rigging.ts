@@ -129,14 +129,63 @@ export function extractArmatures(file: BlendFile): Map<bigint, BlendArmatureData
       walkBone(rootBone, null);
     }
 
+    const restPosition = (ar.int('flag', 0) & 1) !== 0;
+
     armatures.set(block.oldAddress, {
       name,
       address: block.oldAddress,
       bones,
+      restPosition,
     });
   }
 
   return armatures;
+}
+
+/**
+ * Resolves each bone's evaluated armature-space 4x4 matrix in Blender Z-up space,
+ * honoring saved `bPoseChannel.pose_mat` unless the armature has `ARM_RESTPOS` set
+ * or the pose channel matrix is absent/singular.
+ */
+export function computePosedBoneMatricesBlender(
+  armature: BlendArmatureData,
+  poseChannels?: Map<string, BlendPoseChannelData>,
+): number[][] {
+  const usePose = !armature.restPosition && Boolean(poseChannels && poseChannels.size > 0);
+  return armature.bones.map((b) => {
+    if (usePose) {
+      const ch = poseChannels!.get(b.name);
+      if (ch && ch.hasValidPoseMatrix && isValidAffineMatrix(ch.poseMatrixBlender)) {
+        return ch.poseMatrixBlender;
+      }
+    }
+    return b.armMatrixBlender;
+  });
+}
+
+/**
+ * Computes parent-relative local bone matrices in Blender Z-up space from evaluated
+ * `bPoseChannel.pose_mat` so Three.js `Bone` hierarchies start in the exact Blender
+ * saved pose (including Rigify/CloudRig IK, constraints, and drivers) while keeping
+ * `inverseBindMatrices` computed from rest-pose `Bone.arm_mat`.
+ */
+export function computePosedBoneLocalMatricesBlender(
+  armature: BlendArmatureData,
+  poseChannels?: Map<string, BlendPoseChannelData>,
+): number[][] {
+  const posedArmMats = computePosedBoneMatricesBlender(armature, poseChannels);
+  const idxByName = new Map<string, number>();
+  armature.bones.forEach((b, i) => idxByName.set(b.name, i));
+
+  return armature.bones.map((b, i) => {
+    const curMat = posedArmMats[i];
+    if (b.parentName === null) return curMat;
+    const pIdx = idxByName.get(b.parentName);
+    if (pIdx === undefined) return curMat;
+    const invParent = mat4Invert(posedArmMats[pIdx]);
+    if (!invParent) return b.localMatrixBlender;
+    return mat4Multiply(invParent, curMat);
+  });
 }
 
 /**
@@ -149,7 +198,7 @@ export function extractPoseChannels(
   const result = new Map<string, BlendPoseChannelData>();
   const poseAddr = objectReader.ptr('pose');
   if (poseAddr === 0n) return result;
-  const pose = readPointerStruct(file, poseAddr, 'bPose');
+  const pose = readPointerStruct(file, poseAddr, 'bPose', objectReader.ownerAddress);
   if (!pose) return result;
 
   for (const ch of pose.listBase('chanbase', 'bPoseChannel')) {
@@ -160,6 +209,7 @@ export function extractPoseChannels(
     const eul = ch.floatArray('eul');
     const size = ch.floatArray('size');
     const poseMat = ch.floatArray('pose_mat');
+    const hasValidPoseMatrix = isValidAffineMatrix(poseMat);
 
     result.set(boneName, {
       boneName,
@@ -168,7 +218,8 @@ export function extractPoseChannels(
       eul: [eul[0] ?? 0, eul[1] ?? 0, eul[2] ?? 0],
       scale: [size[0] ?? 1, size[1] ?? 1, size[2] ?? 1],
       rotMode: ch.int('rotmode', 0),
-      poseMatrixBlender: isValidAffineMatrix(poseMat) ? poseMat : mat4Identity(),
+      poseMatrixBlender: hasValidPoseMatrix ? poseMat : mat4Identity(),
+      hasValidPoseMatrix,
     });
   }
 

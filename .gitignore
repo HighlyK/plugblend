@@ -10,6 +10,7 @@ examples/*/dist/
 # Oversized & local demo test fixtures (>100MB GitHub limit without LFS); scene.blend (18MB) is tracked
 fixtures/test.blend
 blender-3.3-splash.blend
+blender-5.2-splash.blend
 blender-5.3-splash.blend
 cloth_tear_space_fabric.blend
 cube_diorama.blend

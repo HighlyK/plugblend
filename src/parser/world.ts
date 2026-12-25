@@ -149,6 +149,57 @@ export function extractWorlds(
           return undefined;
         };
 
+        const resolveColorSource = (
+          sock: WorldSocket | undefined,
+          depth = 0,
+        ): { node: WorldNode | undefined; strengthScale: number; colorScale: [number, number, number] } => {
+          if (!sock || depth > 8) {
+            return { node: undefined, strengthScale: 1, colorScale: [1, 1, 1] };
+          }
+          const lk = linkByTo.get(sock.addr);
+          if (!lk) return { node: undefined, strengthScale: 1, colorScale: [1, 1, 1] };
+          const src = nodes.get(lk.fromNode);
+          if (!src) return { node: undefined, strengthScale: 1, colorScale: [1, 1, 1] };
+
+          if (src.idname === 'ShaderNodeTexEnvironment' || src.idname === 'ShaderNodeTexSky') {
+            return { node: src, strengthScale: 1, colorScale: [1, 1, 1] };
+          }
+
+          if (src.idname === 'ShaderNodeHueSaturation') {
+            const val = src.inputs.find((s) => s.name === 'Value')?.floatVal ?? 1.0;
+            const fac = src.inputs.find((s) => s.name === 'Fac' || s.name === 'Factor')?.floatVal ?? 1.0;
+            const mul = Math.max(0.05, 1.0 + (val - 1.0) * Math.max(0, Math.min(1, fac)));
+            const inner = resolveColorSource(src.inputs.find((s) => s.name === 'Color'), depth + 1);
+            return {
+              node: inner.node,
+              strengthScale: inner.strengthScale * mul,
+              colorScale: inner.colorScale,
+            };
+          }
+
+          if (
+            src.idname === 'ShaderNodeBrightContrast' ||
+            src.idname === 'ShaderNodeGamma' ||
+            src.idname === 'ShaderNodeRGBCurve' ||
+            src.idname === 'ShaderNodeInvert'
+          ) {
+            const inner = resolveColorSource(src.inputs.find((s) => s.name === 'Color'), depth + 1);
+            return inner;
+          }
+
+          if (src.idname === 'ShaderNodeMixRGB' || src.idname === 'ShaderNodeMix') {
+            const colInputs = src.inputs.filter(
+              (s) => s.type === 2 || s.name === 'Color1' || s.name === 'Color2' || s.name === 'A' || s.name === 'B',
+            );
+            for (const ci of colInputs) {
+              const inner = resolveColorSource(ci, depth + 1);
+              if (inner.node) return inner;
+            }
+          }
+
+          return { node: src, strengthScale: 1, colorScale: [1, 1, 1] };
+        };
+
         const evalBackgroundNode = (nodeAddr: bigint, depth = 0): BlendWorldBranch => {
           if (depth > 8) return { kind: 'solid', color: [...horizonColor], strength: 1.0 };
           const node = nodes.get(nodeAddr);
@@ -157,13 +208,14 @@ export function extractWorlds(
           if (node.idname === 'ShaderNodeBackground' || node.idname === 'ShaderNodeEmission') {
             const colorSock = node.inputs.find((s) => s.name === 'Color');
             const strengthSock = node.inputs.find((s) => s.name === 'Strength');
-            const strength = Math.max(0, strengthSock?.floatVal ?? 1.0);
+            const baseStrength = Math.max(0, strengthSock?.floatVal ?? 1.0);
             const fallbackColor: [number, number, number] = colorSock?.rgbaVal
               ? [colorSock.rgbaVal[0], colorSock.rgbaVal[1], colorSock.rgbaVal[2]]
               : [...horizonColor];
 
-            const colorLink = colorSock ? linkByTo.get(colorSock.addr) : undefined;
-            const colorSrc = colorLink ? nodes.get(colorLink.fromNode) : undefined;
+            const resolved = resolveColorSource(colorSock, 0);
+            const colorSrc = resolved.node;
+            const strength = Math.max(0, baseStrength * resolved.strengthScale);
 
             if (colorSrc?.idname === 'ShaderNodeTexEnvironment') {
               const img = colorSrc.idPtr !== 0n ? images.get(colorSrc.idPtr) : undefined;
@@ -182,7 +234,7 @@ export function extractWorlds(
             if (colorSrc?.idname === 'ShaderNodeTexSky') {
               const skyStor =
                 colorSrc.storagePtr !== 0n
-                  ? readPointerStruct(file, colorSrc.storagePtr, 'NodeTexSky')
+                  ? readPointerStruct(file, colorSrc.storagePtr, 'NodeTexSky', treeOwner)
                   : null;
               const modelCode = skyStor?.int('sky_model', 2) ?? 2;
               const dirArr = skyStor?.floatArray('sun_direction') ?? [];

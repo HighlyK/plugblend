@@ -662,6 +662,8 @@ export interface BlendArmatureData {
   name: string;
   address: bigint;
   bones: BlendBoneData[];
+  /** True when `bArmature.flag & 1` (`ARM_RESTPOS`) forces the armature into Rest Position. */
+  restPosition?: boolean;
 }
 
 export interface BlendPoseChannelData {
@@ -672,6 +674,8 @@ export interface BlendPoseChannelData {
   scale: [number, number, number];
   rotMode: number;
   poseMatrixBlender: number[];
+  /** True when `bPoseChannel.pose_mat` held a valid non-singular affine transform. */
+  hasValidPoseMatrix?: boolean;
 }
 
 export interface BlendKeyframeChannel {

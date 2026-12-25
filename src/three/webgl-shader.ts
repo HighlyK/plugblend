@@ -107,18 +107,40 @@ float bwMapRange(float v, float fMin, float fMax, float tMin, float tMax, bool d
 }
 
 vec3 bwRgbToHsv(vec3 c) {
-  vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
-  vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
-  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
-  float d = q.x - min(q.w, q.y);
-  float e = 1.0e-10;
-  return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+  c = max(c, vec3(0.0));
+  float cmax = max(c.r, max(c.g, c.b));
+  float cmin = min(c.r, min(c.g, c.b));
+  float cdelta = cmax - cmin;
+  float v = cmax;
+  float s = cmax > 1e-6 ? cdelta / cmax : 0.0;
+  float h = 0.0;
+  if (cdelta > 1e-6) {
+    vec3 d = (vec3(cmax) - c) / cdelta;
+    if (c.r >= cmax) h = d.b - d.g;
+    else if (c.g >= cmax) h = 2.0 + d.r - d.b;
+    else h = 4.0 + d.g - d.r;
+    h = fract(h / 6.0);
+  }
+  return vec3(h, s, v);
 }
 
-vec3 bwHsvToRgb(vec3 c) {
-  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
-  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
-  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+vec3 bwHsvToRgb(vec3 hsv) {
+  float h = fract(hsv.x);
+  float s = clamp(hsv.y, 0.0, 1.0);
+  float v = max(hsv.z, 0.0);
+  if (s <= 1e-6) return vec3(v);
+  float h6 = h * 6.0;
+  float i = floor(h6);
+  float f = h6 - i;
+  float p = v * (1.0 - s);
+  float q = v * (1.0 - s * f);
+  float t = v * (1.0 - s * (1.0 - f));
+  if (i < 1.0) return vec3(v, t, p);
+  if (i < 2.0) return vec3(q, v, p);
+  if (i < 3.0) return vec3(p, v, t);
+  if (i < 4.0) return vec3(p, q, v);
+  if (i < 5.0) return vec3(t, p, v);
+  return vec3(v, p, q);
 }
 
 float bwSafeDiv(float a, float b) {
@@ -212,10 +234,31 @@ vec3 bwBlendColor(vec3 c1, vec3 c2, float fac, int mode) {
     vec3 denom = max(vec3(1.0) - f * (vec3(1.0) - c2), vec3(1e-4));
     return clamp(vec3(1.0) - (vec3(1.0) - c1) / denom, vec3(0.0), vec3(1.0));
   }
-  if (mode == 16) { // SOFT_LIGHT
-    return mix(c1, (vec3(1.0) - 2.0 * c2) * c1 * c1 + 2.0 * c2 * c1, f);
+  if (mode == 12) { // HUE (MA_RAMP_HUE)
+    vec3 h1 = bwRgbToHsv(c1);
+    vec3 h2 = bwRgbToHsv(c2);
+    return mix(c1, h2.y > 1e-4 ? bwHsvToRgb(vec3(h2.x, h1.y, h1.z)) : c1, f);
   }
-  if (mode == 17) return mix(c1, c1 + 2.0 * c2 - vec3(1.0), f); // LINEAR_LIGHT
+  if (mode == 13) { // SATURATION (MA_RAMP_SAT)
+    vec3 h1 = bwRgbToHsv(c1);
+    vec3 h2 = bwRgbToHsv(c2);
+    return mix(c1, h1.y > 1e-4 ? bwHsvToRgb(vec3(h1.x, mix(h1.y, h2.y, f), h1.z)) : c1, f);
+  }
+  if (mode == 14) { // VALUE (MA_RAMP_VAL)
+    vec3 h1 = bwRgbToHsv(c1);
+    vec3 h2 = bwRgbToHsv(c2);
+    return bwHsvToRgb(vec3(h1.x, h1.y, mix(h1.z, h2.z, f)));
+  }
+  if (mode == 15) { // COLOR (MA_RAMP_COLOR)
+    vec3 h1 = bwRgbToHsv(c1);
+    vec3 h2 = bwRgbToHsv(c2);
+    return mix(c1, h2.y > 1e-4 ? bwHsvToRgb(vec3(h2.x, h2.y, h1.z)) : c1, f);
+  }
+  if (mode == 16) { // SOFT_LIGHT (exact Blender MA_RAMP_SOFT)
+    vec3 scr = vec3(1.0) - (vec3(1.0) - c2) * (vec3(1.0) - c1);
+    return mix(c1, ((vec3(1.0) - c1) * c2 + scr) * c1, f);
+  }
+  if (mode == 17) return c1 + f * (2.0 * c2 - vec3(1.0)); // LINEAR_LIGHT (exact Blender MA_RAMP_LINEAR)
   return mix(c1, c2, f); // MIX (0)
 }
 `;
@@ -367,6 +410,7 @@ export function applyProceduralShaderToStandardMaterial(
   const customVec3AttrNames = new Set<string>();
   let usesDefaultVertexColor = false;
   let usesBackfacing = false;
+  let usesGlassSpecAlpha = false;
   let ssaCounter = 0;
 
   /** Emits piecewise-linear GLSL evaluation for a Blender `CurveMap` point list `[[x, y], ...]`. */
@@ -478,6 +522,12 @@ export function applyProceduralShaderToStandardMaterial(
             if (matchSocketName(src, fromSocket, 'Incoming')) return BLENDER_INCOMING;
             if (matchSocketName(src, fromSocket, 'Position')) return BLENDER_WORLD_POS;
             return BLENDER_WORLD_POS;
+          }
+          case 'ShaderNodeHairInfo': {
+            if (matchSocketName(src, fromSocket, 'Tangent Normal')) {
+              return BLENDER_WORLD_NORMAL;
+            }
+            return `vec3(${emitNodeFloat(src, fromSocket, 0.5)})`;
           }
           case 'ShaderNodeObjectInfo': {
             if (matchSocketName(src, fromSocket, 'Location')) {
@@ -636,7 +686,12 @@ export function applyProceduralShaderToStandardMaterial(
           case 'ShaderNodeAttribute': {
             const rawAttr = (src.attributeName ?? '').trim();
             const aname = rawAttr.toLowerCase();
-            if (aname === 'uv_map' || aname === 'uv_map2' || aname === 'uvmap') {
+            if (
+              aname === 'uv_map' ||
+              aname === 'uv_map2' ||
+              aname === 'uvmap' ||
+              aname === 'surface_uv_coordinate'
+            ) {
               return BLENDER_UV3;
             }
             if (matchSocketName(src, fromSocket, 'Color') || matchSocketName(src, fromSocket, 'Vector')) {
@@ -676,7 +731,9 @@ export function applyProceduralShaderToStandardMaterial(
     if (aname === 'edge_length') return '(1.0 + vBlendStretch)';
     if (aname === 'group2') return 'vBlendGroup2';
     if (aname === 'border') return 'vBlendBorder';
-    if (aname === 'uv_map' || aname === 'uv_map2' || aname === 'uvmap') return 'vBlendUv.x';
+    if (aname === 'uv_map' || aname === 'uv_map2' || aname === 'uvmap' || aname === 'surface_uv_coordinate') {
+      return 'vBlendUv.x';
+    }
     if (trimmed.length > 0) {
       const safe = trimmed.replace(/[^a-zA-Z0-9_]/g, '_');
       if (safe.length > 0) {
@@ -724,6 +781,23 @@ export function applyProceduralShaderToStandardMaterial(
           case 'GeometryNodeInputSceneTime': {
             if (matchSocketName(src, fromSocket, 'Frame')) return 'uBlendFrame';
             return 'uBlendTime';
+          }
+          case 'ShaderNodeHairInfo': {
+            if (matchSocketName(src, fromSocket, 'Intercept')) {
+              customFloatAttrNames.add('hair_intercept');
+              return 'vBlendAttr_hair_intercept';
+            }
+            if (matchSocketName(src, fromSocket, 'Random')) {
+              customFloatAttrNames.add('hair_random');
+              return 'vBlendAttr_hair_random';
+            }
+            if (matchSocketName(src, fromSocket, 'Length')) {
+              customFloatAttrNames.add('hair_length');
+              return 'vBlendAttr_hair_length';
+            }
+            if (matchSocketName(src, fromSocket, 'Is Strand')) return '1.0';
+            if (matchSocketName(src, fromSocket, 'Thickness')) return '0.001';
+            return '0.5';
           }
           case 'ShaderNodeObjectInfo': {
             if (matchSocketName(src, fromSocket, 'Random')) {
@@ -881,6 +955,15 @@ export function applyProceduralShaderToStandardMaterial(
             return `clamp(${v}, ${mn}, ${mx})`;
           }
           case 'ShaderNodeMix': {
+            const isColorMix =
+              src.mixDataType === 2 ||
+              src.mixDataType === 6 ||
+              fromSocket === 'Result_Color' ||
+              matchSocketName(src, fromSocket, 'Result_Color');
+            if (isColorMix) {
+              const col = emitNodeColor(src, fromSocket, [fallback, fallback, fallback]);
+              return `dot(${col}, vec3(0.2126, 0.7152, 0.0722))`;
+            }
             const fac = emitFloat(src, ['Factor_Float', 'Factor', 'Fac'], 0.5, 0);
             const a = emitFloat(src, ['A_Float', 'A'], 0, 2);
             const b = emitFloat(src, ['B_Float', 'B'], 1, 3);
@@ -948,8 +1031,13 @@ export function applyProceduralShaderToStandardMaterial(
           case 'ShaderNodeValToRGB':
           case 'ShaderNodeMixRGB':
           case 'ShaderNodeCombineRGB':
+          case 'ShaderNodeCombineColor':
+          case 'ShaderNodeCombineHSV':
           case 'ShaderNodeGamma':
-          case 'ShaderNodeRGBCurve': {
+          case 'ShaderNodeRGBCurve':
+          case 'ShaderNodeInvert':
+          case 'ShaderNodeHueSaturation':
+          case 'ShaderNodeBrightContrast': {
             const col = emitNodeColor(src, fromSocket, [fallback, fallback, fallback]);
             return `dot(${col}, vec3(0.2126, 0.7152, 0.0722))`;
           }
@@ -1085,7 +1173,7 @@ export function applyProceduralShaderToStandardMaterial(
             const v = emitFloat(src, ['Value'], 1.0, 2);
             const f = emitFloat(src, ['Fac'], 1.0, 3);
             const hsv = memoize(`HS_HSV:${src.id}`, 'vec3', () => `bwRgbToHsv(${c})`, 'vec3(0.0)');
-            return `mix(${c}, bwHsvToRgb(vec3(fract((${hsv}).x + (${h}) - 0.5), clamp((${hsv}).y * (${s}), 0.0, 1.0), (${hsv}).z * (${v}))), clamp(${f}, 0.0, 1.0))`;
+            return `max(mix(${c}, bwHsvToRgb(vec3(fract((${hsv}).x + (${h}) + 0.5), clamp((${hsv}).y * (${s}), 0.0, 1.0), (${hsv}).z * (${v}))), clamp(${f}, 0.0, 1.0)), vec3(0.0))`;
           }
           case 'ShaderNodeBrightContrast': {
             const c = emitColor(src, ['Color'], fallback, 0);
@@ -1107,6 +1195,7 @@ export function applyProceduralShaderToStandardMaterial(
             }
             return `bwHash3v(${c})`;
           }
+          case 'ShaderNodeHairInfo':
           case 'ShaderNodeTexNoise':
           case 'ShaderNodeTexVoronoi':
           case 'ShaderNodeTexWave':
@@ -1156,23 +1245,24 @@ export function applyProceduralShaderToStandardMaterial(
     seen.add(node.id);
 
     if (node.idname === 'ShaderNodeBsdfPrincipled') {
-      const hasColor = Boolean(getInput(node, ['Base Color'], 0).link);
-      const hasRough = Boolean(getInput(node, ['Roughness'], 2).link);
-      const hasMet = Boolean(getInput(node, ['Metallic'], 1).link);
-      const hasAlpha = Boolean(getInput(node, ['Alpha'], 4).link);
+      const alphaIn = getInput(node, ['Alpha'], 4);
+      const alphaDefault = typeof alphaIn.sock?.defaultValue === 'number' ? alphaIn.sock.defaultValue : 1.0;
+      const hasAlpha = Boolean(alphaIn.link) || alphaDefault < 0.999;
+      const emisStrIn = getInput(node, ['Emission Strength']);
+      const emisStrDefault = typeof emisStrIn.sock?.defaultValue === 'number' ? emisStrIn.sock.defaultValue : 0.0;
       const hasEmis =
         Boolean(getInput(node, ['Emission Color', 'Emission']).link) ||
-        Boolean(getInput(node, ['Emission Strength']).link);
+        Boolean(emisStrIn.link) ||
+        emisStrDefault > 1e-4;
 
-      const albedo = hasColor
-        ? emitColor(node, ['Base Color'], [0.8, 0.8, 0.8], 0)
-        : v3Lit(material.color.r, material.color.g, material.color.b);
-      const roughness = hasRough
-        ? `clamp(${emitFloat(node, ['Roughness'], material.roughness, 2)}, 0.04, 1.0)`
-        : fLit(material.roughness);
-      const metallic = hasMet
-        ? `clamp(${emitFloat(node, ['Metallic'], material.metalness, 1)}, 0.0, 1.0)`
-        : fLit(material.metalness);
+      const albedo = emitColor(
+        node,
+        ['Base Color'],
+        [material.color.r, material.color.g, material.color.b],
+        0,
+      );
+      const roughness = `clamp(${emitFloat(node, ['Roughness'], material.roughness, 2)}, 0.04, 1.0)`;
+      const metallic = `clamp(${emitFloat(node, ['Metallic'], material.metalness, 1)}, 0.0, 1.0)`;
       const alpha = hasAlpha ? `clamp(${emitFloat(node, ['Alpha'], 1.0, 4)}, 0.0, 1.0)` : '1.0';
       const emisColor = emitColor(node, ['Emission Color', 'Emission'], [0, 0, 0]);
       const emisStr = emitFloat(node, ['Emission Strength'], 0.0);
@@ -1272,15 +1362,55 @@ export function applyProceduralShaderToStandardMaterial(
     }
 
     if (node.idname === 'ShaderNodeBsdfGlass' || node.idname === 'ShaderNodeBsdfRefraction') {
+      usesGlassSpecAlpha = true;
       const fresnelAlpha =
-        'clamp(0.06 + 0.44 * pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), 3.0), 0.06, 0.55)';
+        'clamp(0.04 + 0.44 * pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), 3.0), 0.04, 0.52)';
       return {
         albedo: emitColor(node, ['Color'], [0.95, 0.98, 1.0], 0),
         emissive: 'vec3(0.0)',
-        roughness: `clamp(${emitFloat(node, ['Roughness'], 0.05, 1)}, 0.04, 0.35)`,
+        roughness: `clamp(${emitFloat(node, ['Roughness'], 0.04, 1)}, 0.02, 0.35)`,
         metallic: '0.0',
-        alpha: node.idname === 'ShaderNodeBsdfRefraction' ? fresnelAlpha : '0.32',
+        alpha: fresnelAlpha,
         hasAlpha: true,
+        isEmissiveOnly: false,
+      };
+    }
+
+    if (node.idname === 'ShaderNodeBsdfHairPrincipled') {
+      usesBackfacing = true; // Ensure DoubleSide rendering for 3D hair ribbons
+      customFloatAttrNames.add('hair_intercept');
+      const param = node.custom1; // 0=Direct Coloring, 1=Melanin Concentration, 2=Absorption Coefficient
+      let baseCol: string;
+      if (param === 1) {
+        const mel = emitFloat(node, ['Melanin'], 0.5, 1);
+        const red = emitFloat(node, ['Melanin Redness'], 0.5, 2);
+        const tint = emitColor(node, ['Tint'], [1, 1, 1], 3);
+        baseCol = `(exp(-(${mel}) * (${mel}) * 2.2 * mix(vec3(0.419, 0.697, 1.37), vec3(0.187, 0.400, 1.05), clamp(${red}, 0.0, 1.0))) * (${tint}))`;
+      } else if (param === 2) {
+        const absCoeff = emitColor(node, ['Absorption Coefficient'], [0.25, 0.52, 1.0], 4);
+        baseCol = `exp(-max(${absCoeff}, vec3(0.0)))`;
+      } else {
+        baseCol = emitColor(node, ['Color'], [0.45, 0.30, 0.16], 0);
+      }
+      const rough = `clamp(${emitFloat(node, ['Roughness'], 0.38, 6)}, 0.14, 0.92)`;
+      // Soft Chiang-2016 multi-scatter tone compression + root-to-tip AO + neutral grazing R-lobe sheen
+      const hairCol = memoize(
+        `HAIR_COL:${node.id}`,
+        'vec3',
+        () => `max(${baseCol}, vec3(0.0))`,
+        'vec3(0.35, 0.24, 0.14)',
+      );
+      const softCol = `(${hairCol} / (vec3(1.0) + ${hairCol} * 0.35))`;
+      const rootAo = '(0.76 + 0.32 * clamp(vBlendAttr_hair_intercept, 0.0, 1.0))';
+      const rim =
+        'pow(1.0 - clamp(abs(dot(normalize(vBlendWorldNormal), normalize(cameraPosition - vBlendWorldPos))), 0.0, 1.0), 2.4)';
+      return {
+        albedo: `((${softCol}) * ${rootAo})`,
+        emissive: `((${softCol}) * (0.04 + 0.08 * ${rim} * (0.4 + 0.6 * clamp(vBlendAttr_hair_intercept, 0.0, 1.0))) + vec3(0.025, 0.023, 0.020) * ${rim})`,
+        roughness: rough,
+        metallic: '0.0',
+        alpha: '1.0',
+        hasAlpha: false,
         isEmissiveOnly: false,
       };
     }
@@ -1507,12 +1637,15 @@ export function applyProceduralShaderToStandardMaterial(
     material.emissive.setRGB(1, 1, 1);
     material.emissiveIntensity = 1.0;
   }
-  if (isEmissiveOnly || hasDynamicAlpha || usesBackfacing) {
+  if (isEmissiveOnly || usesBackfacing || (hasDynamicAlpha && !usesGlassSpecAlpha)) {
     material.side = THREE.DoubleSide;
   }
   if (hasDynamicAlpha) {
     material.transparent = true;
     material.depthWrite = false;
+    if (usesGlassSpecAlpha) {
+      material.opacity = 1.0;
+    }
   } else if (!(material instanceof THREE.MeshPhysicalMaterial && material.transmission > 0.01)) {
     material.transparent = false;
     material.depthWrite = true;
@@ -1554,7 +1687,7 @@ export function applyProceduralShaderToStandardMaterial(
 
   const ssaBlock = ssaDecls.length > 0 ? ssaDecls.join('\n') : '';
 
-  const cacheKey = `plugblend_ssa_${ir.materialName}_${ir.nodes.length}_${ssaDecls.length}_${Object.keys(texUniforms).length}_${usesStretchAttr ? 1 : 0}_${customAttrList.join('_')}_${customVec3List.join('_')}`;
+  const cacheKey = `plugblend_ssa_${ir.materialName}_${ir.nodes.length}_${ssaDecls.length}_${Object.keys(texUniforms).length}_${usesStretchAttr ? 1 : 0}_${usesGlassSpecAlpha ? 1 : 0}_${customAttrList.join('_')}_${customVec3List.join('_')}`;
   material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uBlendTime = timeUniforms.uBlendTime;
@@ -1584,8 +1717,8 @@ attribute float aBlendBorder;
 ${vertCustomAttrDecls}`,
       )
       .replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
+        '#include <skinning_vertex>',
+        `#include <skinning_vertex>
 vBlendLocalPos = position;
 vec4 bwWp = vec4(transformed, 1.0);
 vec3 bwWn = objectNormal;
@@ -1634,6 +1767,12 @@ ${vertCustomAttrAssigns}`,
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <alphamap_fragment>',
         `#include <alphamap_fragment>\ndiffuseColor.a *= clamp(${alphaExpr}, 0.0, 1.0);`,
+      );
+    }
+    if (usesGlassSpecAlpha) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `float bwGlassSpec = max(reflectedLight.directSpecular.r, max(reflectedLight.directSpecular.g, reflectedLight.directSpecular.b)) + dot(reflectedLight.indirectSpecular, vec3(0.333)) * 0.45;\ndiffuseColor.a = clamp(max(diffuseColor.a, bwGlassSpec), 0.04, 1.0);\n#include <opaque_fragment>`,
       );
     }
     if (roughExpr) {
