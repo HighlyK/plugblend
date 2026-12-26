@@ -167,6 +167,22 @@ export function collectTransferables(scene: ParsedBlendScene): Transferable[] {
       pc.positionsYUp = detachCompact(pc.positionsYUp);
       add(pc.positionsYUp);
     }
+    for (const em of sc.particleEmitters ?? []) {
+      em.spawnPositionsYUp = detachCompact(em.spawnPositionsYUp);
+      em.spawnNormalsYUp = detachCompact(em.spawnNormalsYUp);
+      add(em.spawnPositionsYUp);
+      add(em.spawnNormalsYUp);
+    }
+    for (const vol of sc.volumes ?? []) {
+      if (vol.densityGrid) {
+        vol.densityGrid = detachCompact(vol.densityGrid);
+        add(vol.densityGrid);
+      }
+      if (vol.temperatureGrid) {
+        vol.temperatureGrid = detachCompact(vol.temperatureGrid);
+        add(vol.temperatureGrid);
+      }
+    }
   }
 
   for (const clip of scene.animations) {

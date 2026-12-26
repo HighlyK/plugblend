@@ -58,6 +58,7 @@ export interface BuiltBlendScene {
   meshes: THREE.Mesh[];
   materialsByName: Map<string, THREE.Material>;
   materialBuilder: MaterialBuilder;
+  geometryOptimizer: GeometryOptimizer;
   streamingManager: StreamingManager | null;
   cameras: THREE.Camera[];
   cameraDofByName: Map<string, SerializedCameraDof>;
@@ -134,11 +135,18 @@ function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light
   );
 
   if (light.type === 'directional') {
-    const dir = new THREE.DirectionalLight(color, Math.min(3.5, light.intensity * 0.25));
+    const dir = new THREE.DirectionalLight(color, Math.min(4.0, light.intensity * 0.34));
     dir.name = light.name;
     dir.castShadow = castShadows;
     dir.shadow.mapSize.set(1024, 1024);
-    dir.shadow.bias = -0.0004;
+    dir.shadow.camera.left = -95;
+    dir.shadow.camera.right = 95;
+    dir.shadow.camera.top = 95;
+    dir.shadow.camera.bottom = -95;
+    dir.shadow.camera.near = 1;
+    dir.shadow.camera.far = 650;
+    dir.shadow.bias = -0.0005;
+    dir.shadow.normalBias = 0.04;
     dir.userData.blenderEnergy = light.blenderEnergy;
     // Three.js DirectionalLight aims from position -> target (default origin); place target along local -Z
     dir.target.position.set(0, 0, -1);
@@ -180,7 +188,8 @@ function createThreeLight(light: ParsedLight, castShadows: boolean): THREE.Light
   const ptIntensity = Math.min(60, Math.max(0.05, light.intensity * 0.35));
   const pt = new THREE.PointLight(color, ptIntensity, light.range ?? 0, 2);
   pt.name = light.name;
-  pt.castShadow = castShadows;
+  // Defer PointLight cube-map shadows to PerformanceManager's shadow budget (avoids 6x shadow passes per point light)
+  pt.castShadow = false;
   return pt;
 }
 
@@ -407,7 +416,18 @@ export async function buildThreeSceneFromParsed(
               meshObj.name = node.name;
               meshObj.castShadow = castShadows && !isHairCurves;
               meshObj.receiveShadow = castShadows;
-              meshObj.frustumCulled = !isSkinned;
+              if (meshObj instanceof THREE.SkinnedMesh) {
+                if (!bp.geometry.boundingSphere) bp.geometry.computeBoundingSphere();
+                if (bp.geometry.boundingSphere) {
+                  meshObj.boundingSphere = bp.geometry.boundingSphere.clone();
+                  meshObj.boundingSphere.radius = Math.max(meshObj.boundingSphere.radius * 2.5, 4.0);
+                  meshObj.frustumCulled = true;
+                } else {
+                  meshObj.frustumCulled = false;
+                }
+              } else {
+                meshObj.frustumCulled = true;
+              }
               if (bp.morphTargetNames.length > 0) {
                 meshObj.updateMorphTargets();
                 meshObj.morphTargetInfluences = [...bp.morphTargetDefaults];
@@ -442,7 +462,18 @@ export async function buildThreeSceneFromParsed(
                 primMesh.name = `${node.name}_prim${pi}`;
                 primMesh.castShadow = castShadows;
                 primMesh.receiveShadow = castShadows;
-                primMesh.frustumCulled = !isSkinned;
+                if (primMesh instanceof THREE.SkinnedMesh) {
+                  if (!bp.geometry.boundingSphere) bp.geometry.computeBoundingSphere();
+                  if (bp.geometry.boundingSphere) {
+                    primMesh.boundingSphere = bp.geometry.boundingSphere.clone();
+                    primMesh.boundingSphere.radius = Math.max(primMesh.boundingSphere.radius * 2.5, 4.0);
+                    primMesh.frustumCulled = true;
+                  } else {
+                    primMesh.frustumCulled = false;
+                  }
+                } else {
+                  primMesh.frustumCulled = true;
+                }
                 if (bp.morphTargetNames.length > 0) {
                   primMesh.updateMorphTargets();
                   primMesh.morphTargetInfluences = [...bp.morphTargetDefaults];
@@ -496,11 +527,17 @@ export async function buildThreeSceneFromParsed(
     objectsByName.set(node.name, obj);
   }
 
-  // 2. Wire parent -> child hierarchy
+  // 2. Wire parent -> child hierarchy (including live animated PARBONE attachments!)
   for (const node of sceneDesc.nodes) {
     const obj = objectsByNodeId.get(node.id);
     if (!obj) continue;
-    const parentObj = node.parentId >= 0 ? objectsByNodeId.get(node.parentId) : undefined;
+    let parentObj: THREE.Object3D | undefined =
+      node.parentId >= 0 ? objectsByNodeId.get(node.parentId) : undefined;
+    if (parentObj && node.parentBoneName) {
+      const armBones = bonesByArmatureNodeId.get(node.parentId);
+      const targetBone = armBones?.find((b) => b.name === node.parentBoneName);
+      if (targetBone) parentObj = targetBone;
+    }
     if (parentObj) parentObj.add(obj);
     else root.add(obj);
   }
@@ -715,7 +752,11 @@ export async function buildThreeSceneFromParsed(
     for (const tr of clip.tracks) {
       const targetObj =
         tr.targetType === 'bone' && tr.boneName
-          ? objectsByName.get(tr.boneName)
+          ? (tr.targetNodeId >= 0
+              ? bonesByArmatureNodeId.get(tr.targetNodeId)?.find((b) => b.name === tr.boneName)
+              : undefined) ??
+            objectsByName.get(tr.targetName)?.getObjectByName(tr.boneName) ??
+            objectsByName.get(tr.boneName)
           : (tr.targetNodeId >= 0 ? objectsByNodeId.get(tr.targetNodeId) : undefined) ??
             objectsByName.get(tr.targetName);
       if (!targetObj) continue;
@@ -768,6 +809,19 @@ export async function buildThreeSceneFromParsed(
             ),
           );
         }
+      } else if (tr.property === 'lens' && targetObj instanceof THREE.PerspectiveCamera) {
+        const camMeta = targetObj.userData?.blenderCamera as ParsedCamera | undefined;
+        const fovVals = new Array<number>(tr.values.length);
+        for (let vi = 0; vi < tr.values.length; vi++) {
+          const lensMm = Math.max(1, tr.values[vi]);
+          fovVals[vi] = camMeta
+            ? computeVerticalFovDeg({ ...camMeta, lens: lensMm }, aspect)
+            : THREE.MathUtils.radToDeg(2 * Math.atan(24 / (2 * lensMm)));
+        }
+        targetObj.userData.hasAnimatedFov = true;
+        kfTracks.push(
+          new THREE.NumberKeyframeTrack(`${targetObj.uuid}.fov`, Array.from(tr.times), fovVals, interp),
+        );
       }
     }
 
@@ -804,6 +858,7 @@ export async function buildThreeSceneFromParsed(
     meshes,
     materialsByName: matBuilder.getBuiltMaterials(),
     materialBuilder: matBuilder,
+    geometryOptimizer: geomOpt,
     streamingManager,
     cameras,
     cameraDofByName,

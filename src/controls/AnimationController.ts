@@ -26,10 +26,16 @@ export class AnimationController {
   private activeActions: THREE.AnimationAction[] = [];
   private activeIndex = -1;
   private speed = 1.0;
+  private readonly animatedCameras: THREE.PerspectiveCamera[] = [];
 
   constructor(root: THREE.Object3D, clips: THREE.AnimationClip[]) {
     this.mixer = new THREE.AnimationMixer(root);
     this.clips = clips;
+    root.traverse((o) => {
+      if (o instanceof THREE.PerspectiveCamera) {
+        this.animatedCameras.push(o);
+      }
+    });
     // Only pre-activate the first timeline-assigned (non-library) clip so character rigs
     // with standalone pose/expression library actions stay in their clean rest pose on load.
     const firstActiveIdx = clips.findIndex((c) => !isLibraryClip(c));
@@ -176,6 +182,12 @@ export class AnimationController {
   update(deltaSeconds: number): boolean {
     if (!this.enabled || !this.playing || !this.activeAction) return false;
     this.mixer.update(deltaSeconds);
+    for (let i = 0; i < this.animatedCameras.length; i++) {
+      const cam = this.animatedCameras[i];
+      if (cam.userData?.hasAnimatedFov) {
+        cam.updateProjectionMatrix();
+      }
+    }
     return true;
   }
 

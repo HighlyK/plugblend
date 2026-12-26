@@ -22,6 +22,7 @@ export {
   type SimplifyOptions,
 } from './MeshSimplifier.js';
 export { PostProcessingManager } from './PostProcessingManager.js';
+export { VolumeRaymarchController, type BoundVolumeMesh } from './VolumeRaymarcher.js';
 export {
   buildThreeSceneFromParsed,
   type BuiltBlendScene,

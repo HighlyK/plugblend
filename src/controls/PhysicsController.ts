@@ -236,7 +236,17 @@ export class PhysicsController {
           if (!mesh && c instanceof THREE.Mesh) mesh = c;
         });
       }
-      if (mesh) this.boundCaches.push({ cache: pc, mesh });
+      if (mesh) {
+        mesh.frustumCulled = false;
+        const posAttr = mesh.geometry.getAttribute('position');
+        if (posAttr instanceof THREE.BufferAttribute) {
+          posAttr.setUsage(THREE.DynamicDrawUsage);
+        }
+        this.boundCaches.push({ cache: pc, mesh });
+      }
+    }
+    if (this.boundCaches.length > 0) {
+      this.currentFrame = this.boundCaches[0].cache.startFrame;
     }
 
     // Detect live Blender 5.2+ Geometry Nodes Cloth Dynamics + Collider pairs
@@ -361,8 +371,28 @@ export class PhysicsController {
       const off0 = idx0 * stride;
       const off1 = idx1 * stride;
       const dst = posAttr.array as Float32Array;
-      for (let i = 0; i < stride; i++) {
-        dst[i] = cache.positionsYUp[off0 + i] * (1 - alpha) + cache.positionsYUp[off1 + i] * alpha;
+      const w0 = 1 - alpha;
+      const w1 = alpha;
+
+      // Blender stores Cloth / SoftBody PTCacheMem vertices in WORLD space (already converted to Y-up).
+      // Transform world-space positions into the mesh's local coordinate frame so object/parent
+      // transforms (e.g. a rigged character's world position) are never double-applied!
+      mesh.updateMatrixWorld(true);
+      this.tmpInvMat.copy(mesh.matrixWorld).invert();
+      const te = this.tmpInvMat.elements;
+      const m00 = te[0], m01 = te[4], m02 = te[8],  m03 = te[12];
+      const m10 = te[1], m11 = te[5], m12 = te[9],  m13 = te[13];
+      const m20 = te[2], m21 = te[6], m22 = te[10], m23 = te[14];
+
+      const src = cache.positionsYUp;
+      for (let p = 0; p < cache.pointCount; p++) {
+        const i = p * 3;
+        const wx = src[off0 + i] * w0 + src[off1 + i] * w1;
+        const wy = src[off0 + i + 1] * w0 + src[off1 + i + 1] * w1;
+        const wz = src[off0 + i + 2] * w0 + src[off1 + i + 2] * w1;
+        dst[i]     = m00 * wx + m01 * wy + m02 * wz + m03;
+        dst[i + 1] = m10 * wx + m11 * wy + m12 * wz + m13;
+        dst[i + 2] = m20 * wx + m21 * wy + m22 * wz + m23;
       }
       posAttr.needsUpdate = true;
       mesh.geometry.computeVertexNormals();
@@ -409,7 +439,77 @@ export class PhysicsController {
   }
 
   private stepClothSim(sim: BoundClothSim, dt: number, animTime?: number): boolean {
-    if (sim.colliders.length === 0) return false;
+    // Wind + gravity flutter path for unbaked ClothModifierData meshes with 0 colliders
+    if (sim.colliders.length === 0) {
+      const vertCount = sim.pinMask.length;
+      const curr = sim.currPos;
+      const prev = sim.prevPos;
+      const rest = sim.restPos;
+      const pin = sim.pinMask;
+      const t = (animTime ?? performance.now() * 0.001) * 2.4;
+      const damping = Math.pow(0.94, dt * 60);
+      const restPull = Math.min(0.06, dt * 1.4);
+
+      for (let i = 0; i < vertCount; i++) {
+        const i3 = i * 3;
+        if (pin[i]) {
+          curr[i3] = rest[i3];
+          curr[i3 + 1] = rest[i3 + 1];
+          curr[i3 + 2] = rest[i3 + 2];
+          continue;
+        }
+        const vx = (curr[i3] - prev[i3]) * damping;
+        const vy = (curr[i3 + 1] - prev[i3 + 1]) * damping;
+        const vz = (curr[i3 + 2] - prev[i3 + 2]) * damping;
+        prev[i3] = curr[i3];
+        prev[i3 + 1] = curr[i3 + 1];
+        prev[i3 + 2] = curr[i3 + 2];
+
+        const wave = Math.sin(t + rest[i3] * 3.1 + rest[i3 + 1] * 2.4) * 0.0045;
+        const gust = Math.cos(t * 0.73 + rest[i3 + 2] * 2.7) * 0.003;
+        curr[i3] = curr[i3] + vx + (rest[i3] - curr[i3]) * restPull + wave;
+        curr[i3 + 1] = curr[i3 + 1] + vy + (rest[i3 + 1] - curr[i3 + 1]) * restPull - 0.0018;
+        curr[i3 + 2] = curr[i3 + 2] + vz + (rest[i3 + 2] - curr[i3 + 2]) * restPull + gust;
+      }
+
+      const ea = sim.edgeA;
+      const eb = sim.edgeB;
+      const elen = sim.edgeRestLen;
+      for (let e = 0; e < ea.length; e++) {
+        const a = ea[e];
+        const b = eb[e];
+        const a3 = a * 3;
+        const b3 = b * 3;
+        const dx = curr[b3] - curr[a3];
+        const dy = curr[b3 + 1] - curr[a3 + 1];
+        const dz = curr[b3 + 2] - curr[a3 + 2];
+        const d = Math.hypot(dx, dy, dz);
+        if (d < 1e-6) continue;
+        const diff = ((d - elen[e]) / d) * 0.45;
+        if (!pin[a] && !pin[b]) {
+          curr[a3] += dx * diff * 0.5;
+          curr[a3 + 1] += dy * diff * 0.5;
+          curr[a3 + 2] += dz * diff * 0.5;
+          curr[b3] -= dx * diff * 0.5;
+          curr[b3 + 1] -= dy * diff * 0.5;
+          curr[b3 + 2] -= dz * diff * 0.5;
+        } else if (!pin[a]) {
+          curr[a3] += dx * diff;
+          curr[a3 + 1] += dy * diff;
+          curr[a3 + 2] += dz * diff;
+        } else if (!pin[b]) {
+          curr[b3] -= dx * diff;
+          curr[b3 + 1] -= dy * diff;
+          curr[b3 + 2] -= dz * diff;
+        }
+      }
+
+      const posAttr = sim.mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+      (posAttr.array as Float32Array).set(curr);
+      posAttr.needsUpdate = true;
+      if ((sim.normalTick++ & 1) === 0) sim.mesh.geometry.computeVertexNormals();
+      return true;
+    }
 
     // Reset torn cloth seamlessly whenever the animation loops back to start
     if (animTime !== undefined) {

@@ -19,6 +19,7 @@ const CONSTRAINT_TYPE_MAP: Record<number, BlendConstraintType> = {
   15: 'LIMIT_ROTATION',
   20: 'MAINTAIN_VOLUME',
   22: 'DAMPED_TRACK',
+  24: 'SPLINE_IK',
 };
 
 const TRACK_AXIS_NAMES: Record<number, string> = {
@@ -117,6 +118,8 @@ function parseConstraintList(
         ir.iterations = Math.max(1, dataReader.int('iterations', 50));
         ir.weight = dataReader.float('weight', 1.0);
         ir.orientWeight = dataReader.float('orientweight', 0.0);
+      } else if (type === 'SPLINE_IK') {
+        ir.chainLength = Math.max(1, dataReader.int('chainlen', 4));
       }
     }
 

@@ -321,6 +321,18 @@ export interface ProceduralShaderIR {
   links: ProceduralLinkIR[];
 }
 
+export interface BlendVolumeShaderParams {
+  nodeType: string;
+  density: number;
+  color: [number, number, number];
+  anisotropy: number;
+  emissionStrength: number;
+  emissionColor: [number, number, number];
+  blackbodyIntensity: number;
+  blackbodyTint: [number, number, number];
+  temperature: number;
+}
+
 export interface BlendMaterialData {
   name: string;
   address: bigint;
@@ -338,6 +350,12 @@ export interface BlendMaterialData {
   clearcoatFactor: number;
   clearcoatRoughness: number;
   specularFactor: number;
+  subsurfaceWeight?: number;
+  subsurfaceScale?: number;
+  subsurfaceRadius?: [number, number, number];
+  sheenWeight?: number;
+  sheenRoughness?: number;
+  volumeShader?: BlendVolumeShaderParams | null;
   baseColorTexture: bigint | null;
   baseColorTransform: TextureTransform2D | null;
   normalTexture: bigint | null;
@@ -506,6 +524,7 @@ export type BlendConstraintType =
   | 'MAINTAIN_VOLUME'
   | 'FOLLOW_PATH'
   | 'IK'
+  | 'SPLINE_IK'
   | 'DAMPED_TRACK'
   | 'LOCKED_TRACK'
   | 'LIMIT_LOCATION'
@@ -592,7 +611,7 @@ export interface BlendSkySettings {
 }
 
 export interface BlendWorldBranch {
-  kind: 'solid' | 'environment' | 'sky';
+  kind: 'solid' | 'environment' | 'sky' | 'gradient';
   color: [number, number, number];
   strength: number;
   imageAddress?: bigint | null;
@@ -600,6 +619,7 @@ export interface BlendWorldBranch {
   imagePath?: string;
   rotationEuler?: [number, number, number];
   sky?: BlendSkySettings;
+  gradientStops?: ColorRampStop[];
 }
 
 export interface BlendWorldData {
@@ -679,12 +699,12 @@ export interface BlendPoseChannelData {
 }
 
 export interface BlendKeyframeChannel {
-  targetType: 'object' | 'bone' | 'shapekey' | 'light' | 'material';
+  targetType: 'object' | 'bone' | 'shapekey' | 'camera' | 'light' | 'material';
   targetObjectAddress: bigint;
   targetName: string;
   boneName?: string;
   shapeKeyName?: string;
-  property: 'translation' | 'rotation' | 'scale' | 'weights' | 'energy' | 'color';
+  property: 'translation' | 'rotation' | 'scale' | 'weights' | 'lens' | 'dofFocusDistance' | 'energy' | 'color';
   times: Float32Array;
   values: Float32Array;
   interpolation: 'LINEAR' | 'STEP';
@@ -799,6 +819,12 @@ export interface ParsedMaterial {
   clearcoatFactor: number;
   clearcoatRoughness: number;
   specularFactor: number;
+  subsurfaceWeight?: number;
+  subsurfaceScale?: number;
+  subsurfaceRadius?: [number, number, number];
+  sheenWeight?: number;
+  sheenRoughness?: number;
+  volumeShader?: BlendVolumeShaderParams | null;
   baseColorImageId: number | null;
   baseColorTransform: TextureTransform2D | null;
   normalImageId: number | null;
@@ -888,7 +914,7 @@ export interface ParsedLight {
 }
 
 export interface ParsedWorldBranch {
-  kind: 'solid' | 'environment' | 'sky';
+  kind: 'solid' | 'environment' | 'sky' | 'gradient';
   color: [number, number, number];
   strength: number;
   imageId: number | null;
@@ -896,6 +922,7 @@ export interface ParsedWorldBranch {
   imagePath?: string;
   rotationEuler?: [number, number, number];
   sky?: BlendSkySettings;
+  gradientStops?: ColorRampStop[];
 }
 
 export interface ParsedWorld {
@@ -933,6 +960,8 @@ export interface ParsedSceneNode {
   name: string;
   blenderType: string;
   parentId: number; // -1 for root node
+  /** Optional bone name when parented via Blender `PARBONE` (`partype === 4`). */
+  parentBoneName?: string;
   /** Local column-major 4x4 matrix in Three.js Y-up space. */
   localMatrixYUp: Float32Array;
   meshId: number | null;
@@ -1137,11 +1166,11 @@ export interface ParsedPointCache {
 }
 
 export interface ParsedAnimationTrack {
-  targetType: 'object' | 'bone' | 'shapekey' | 'light' | 'material';
+  targetType: 'object' | 'bone' | 'shapekey' | 'camera' | 'light' | 'material';
   targetNodeId: number; // -1 if bone/global lookup by name
   targetName: string;
   boneName?: string;
-  property: 'translation' | 'rotation' | 'scale' | 'weights';
+  property: 'translation' | 'rotation' | 'scale' | 'weights' | 'lens' | 'dofFocusDistance';
   times: Float32Array;
   values: Float32Array;
   interpolation: 'LINEAR' | 'STEP';
@@ -1251,6 +1280,72 @@ export interface ParsedFluidSimulation {
   effectors: ParsedFluidEffector[];
 }
 
+export interface ParsedVolumeObject {
+  objectName: string;
+  nodeId: number;
+  source: 'OPENVDB' | 'MANTAFLOW_GAS';
+  filepath: string;
+  isSequence: boolean;
+  frameStart: number;
+  frameDuration: number;
+  materialId: number | null;
+  shader: BlendVolumeShaderParams;
+  /** Local volume AABB min/max in Three.js Y-up coordinates. */
+  boundsMinYUp: [number, number, number];
+  boundsMaxYUp: [number, number, number];
+  /** World transform of the volume object in Three.js Y-up space. */
+  matrixWorldYUp: number[];
+  /** Optional embedded packed OpenVDB/voxel 3D grid resolution (`[nx, ny, nz]`) & normalized density [0..255]. */
+  gridResolution?: [number, number, number];
+  densityGrid?: Uint8Array;
+  temperatureGrid?: Uint8Array;
+}
+
+export interface ParsedOceanSurface {
+  objectName: string;
+  modifierName: string;
+  geometryMode: 'GENERATE' | 'DISPLACE';
+  resolution: number;
+  spatialSize: number;
+  size: number;
+  repeatX: number;
+  repeatY: number;
+  windVelocity: number;
+  waveScale: number;
+  choppiness: number;
+  waveDirection: number;
+  waveAlignment: number;
+  damp: number;
+  smallestWave: number;
+  depth: number;
+  foamCoverage: number;
+  time: number;
+  seed: number;
+}
+
+export interface ParsedParticleEmitter {
+  objectName: string;
+  name: string;
+  isHair: boolean;
+  count: number;
+  startFrame: number;
+  endFrame: number;
+  lifetime: number;
+  lifetimeRandom: number;
+  normalVelocity: number;
+  randomVelocity: number;
+  size: number;
+  randSize: number;
+  gravityFactor: number;
+  seed: number;
+  prototypeMeshId: number | null;
+  prototypeMaterialIds: (number | null)[];
+  /** Emitter world-space surface spawn points in Three.js Y-up space (`3 * spawnCount`). */
+  spawnPositionsYUp: Float32Array;
+  /** Emitter world-space surface spawn normals in Three.js Y-up space (`3 * spawnCount`). */
+  spawnNormalsYUp: Float32Array;
+}
+
 export interface ParsedSceneDescriptor {
   id: number;
   name: string;
@@ -1272,6 +1367,12 @@ export interface ParsedSceneDescriptor {
   geoNodesPrograms: ParsedGeoNodesProgram[];
   /** Live Blender Mantaflow / Elbeem Liquid & Fluid simulations extracted from `FluidModifierData`. */
   fluidSimulations: ParsedFluidSimulation[];
+  /** Native OpenVDB (`VO`) & Mantaflow GAS volumetric domains rendered via WebGL2 3D raymarching. */
+  volumes?: ParsedVolumeObject[];
+  /** Live `OceanModifierData` Phillips-spectrum ocean surfaces evaluated in real time. */
+  oceanSurfaces?: ParsedOceanSurface[];
+  /** Live ballistic / gravity `PARTICLE_SYSTEM` emitters driven via GPU `InstancedMesh`. */
+  particleEmitters?: ParsedParticleEmitter[];
   curvePaths: ParsedCurvePath[];
   pointCaches: ParsedPointCache[];
   rigidBodies: SerializedRigidBody[];
@@ -1301,6 +1402,9 @@ export interface ParseStats {
   evaluatedModifierCount: number;
   geoNodesInstanceCount: number;
   fluidDomainCount: number;
+  volumeCount?: number;
+  oceanCount?: number;
+  particleEmitterCount?: number;
   rigidBodyCount: number;
   pointCacheCount: number;
   curveCount: number;

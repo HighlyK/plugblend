@@ -831,6 +831,95 @@ export function extractAnimations(
     });
   }
 
+  // 2b. Camera Data Actions (`Camera.adt` -> animated `lens` focal length & `dof.focus_distance`)
+  for (const obj of objects.values()) {
+    if (obj.type !== 'CAMERA' || obj.dataAddress === 0n) continue;
+    const camReader = readPointerStruct(file, obj.dataAddress, 'Camera');
+    const adtAddr = camReader?.ptr('adt') ?? 0n;
+    if (adtAddr === 0n) continue;
+    const adt = readPointerStruct(file, adtAddr, 'AnimData', camReader?.ownerAddress ?? 0n);
+    const actAddr = adt?.ptr('action') ?? 0n;
+    if (actAddr === 0n) continue;
+    const slotHandle = adt?.int('slot_handle', 0) ?? 0;
+    const actReader = readPointerStruct(file, actAddr, 'bAction');
+    if (!actReader) continue;
+
+    const { format, fcurves } = extractActionFCurves(file, actReader, slotHandle || null);
+    const lensCurve = fcurves.find((fc) => fc.rnaPath === 'lens');
+    const dofCurve = fcurves.find((fc) => fc.rnaPath === 'dof.focus_distance');
+    if (!lensCurve && !dofCurve) continue;
+
+    const camChannels: BlendKeyframeChannel[] = [];
+    if (lensCurve) {
+      const frames = buildSampleFrames([lensCurve]);
+      const startF = frames[0] ?? 0;
+      const times = new Float32Array(frames.length);
+      const values = new Float32Array(frames.length);
+      for (let i = 0; i < frames.length; i++) {
+        times[i] = Math.max(0, (frames[i] - startF) / fps);
+        values[i] = Math.max(1, evaluateFCurveAtFrame(lensCurve, frames[i]));
+      }
+      camChannels.push({
+        targetType: 'camera',
+        targetObjectAddress: obj.address,
+        targetName: obj.name,
+        property: 'lens',
+        times,
+        values,
+        interpolation: lensCurve.keys.every((k) => k.ipo === 0) ? 'STEP' : 'LINEAR',
+      });
+    }
+    if (dofCurve) {
+      const frames = buildSampleFrames([dofCurve]);
+      const startF = frames[0] ?? 0;
+      const times = new Float32Array(frames.length);
+      const values = new Float32Array(frames.length);
+      for (let i = 0; i < frames.length; i++) {
+        times[i] = Math.max(0, (frames[i] - startF) / fps);
+        values[i] = Math.max(0.05, evaluateFCurveAtFrame(dofCurve, frames[i]));
+      }
+      camChannels.push({
+        targetType: 'camera',
+        targetObjectAddress: obj.address,
+        targetName: obj.name,
+        property: 'dofFocusDistance',
+        times,
+        values,
+        interpolation: dofCurve.keys.every((k) => k.ipo === 0) ? 'STEP' : 'LINEAR',
+      });
+    }
+
+    if (camChannels.length > 0) {
+      // Merge into existing object clip for this camera if one exists so scroll/playback scrubs lens together!
+      const existingClip = clips.find((c) =>
+        c.channels.some((ch) => ch.targetObjectAddress === obj.address && ch.targetType === 'object'),
+      );
+      if (existingClip) {
+        existingClip.channels.push(...camChannels);
+        for (const ch of camChannels) {
+          if (ch.times.length > 0 && ch.times[ch.times.length - 1] > existingClip.duration) {
+            existingClip.duration = ch.times[ch.times.length - 1];
+          }
+        }
+      } else {
+        let duration = 0;
+        for (const ch of camChannels) {
+          if (ch.times.length > 0 && ch.times[ch.times.length - 1] > duration) {
+            duration = ch.times[ch.times.length - 1];
+          }
+        }
+        clips.push({
+          name: actReader.idName(true) || `${obj.name}_LensAction`,
+          actionAddress: actAddr,
+          slotHandle: slotHandle || null,
+          format,
+          duration,
+          channels: camChannels,
+        });
+      }
+    }
+  }
+
   // 3. Standalone / Library Armature `bAction` blocks (`AC`) not directly bound to `Object.adt.action`
   //    (e.g. Blender Studio Rain's 19 facial expression / Action-Constraint pose actions).
   //    Marked `isLibraryAction: true` so they appear in clip pickers without auto-playing over rest pose!

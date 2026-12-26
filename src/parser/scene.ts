@@ -45,7 +45,7 @@ const OBJECT_TYPE_MAP: Record<number, string> = {
 const OB_HIDE_VIEWPORT = 1;
 const OB_HIDE_RENDER = 4;
 const OB_HIDE_CAMERA = 8;
-const PARBONE = 4;
+const PARBONE = 7;
 
 function isNonZeroVec3(v: number[]): boolean {
   return v.length === 3 && (Math.abs(v[0]) > 1e-8 || Math.abs(v[1]) > 1e-8 || Math.abs(v[2]) > 1e-8);
@@ -253,17 +253,30 @@ export function extractObjects(
     let parentWorld = resolveWorldMatrix(obj.parentAddress);
     visiting.delete(addr);
 
-    // Handle bone parenting (`partype === PARBONE` = 4): multiply by bone posed/arm matrix
+    // Handle bone parenting (`partype === PARBONE` = 7): Blender parents to bone TAIL (`boneMat * T(0, len, 0)`)
     if (obj.partype === PARBONE && obj.parsubstr && parent.type === 'ARMATURE') {
       const poseCh = parent.poseChannels.get(obj.parsubstr);
-      if (poseCh && isValidAffineMatrix(poseCh.poseMatrixBlender)) {
-        parentWorld = mat4Multiply(parentWorld, poseCh.poseMatrixBlender);
-      } else if (armatures) {
-        const arm = armatures.get(parent.dataAddress);
-        const bone = arm?.bones.find((b) => b.name === obj.parsubstr);
-        if (bone && isValidAffineMatrix(bone.armMatrixBlender)) {
-          parentWorld = mat4Multiply(parentWorld, bone.armMatrixBlender);
-        }
+      const arm = armatures?.get(parent.dataAddress);
+      const bone = arm?.bones.find((b) => b.name === obj.parsubstr);
+      const baseBoneMat =
+        poseCh && isValidAffineMatrix(poseCh.poseMatrixBlender)
+          ? poseCh.poseMatrixBlender
+          : bone && isValidAffineMatrix(bone.armMatrixBlender)
+            ? bone.armMatrixBlender
+            : null;
+      if (baseBoneMat) {
+        const boneLen = bone
+          ? Math.hypot(
+              bone.tailBlender[0] - bone.headBlender[0],
+              bone.tailBlender[1] - bone.headBlender[1],
+              bone.tailBlender[2] - bone.headBlender[2],
+            )
+          : 0;
+        const boneTailMat =
+          boneLen > 1e-6
+            ? mat4Multiply(baseBoneMat, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, boneLen, 0, 1])
+            : baseBoneMat;
+        parentWorld = mat4Multiply(parentWorld, boneTailMat);
       }
     }
 

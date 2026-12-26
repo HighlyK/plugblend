@@ -50,7 +50,7 @@ export const PERFORMANCE_PRESETS: Record<
     antialias: true,
     shadowQuality: 'low',
     targetFPS: 60,
-    powerPreference: 'default',
+    powerPreference: 'high-performance',
     useWorker: true,
     pauseWhenOffscreen: true,
     autoScaleDPR: true,
@@ -283,20 +283,17 @@ export class PerformanceManager {
     this.renderer.shadowMap.needsUpdate = true;
 
     if (this.scene) {
+      const dirLights: THREE.DirectionalLight[] = [];
+      const spotLights: THREE.SpotLight[] = [];
+      const pointLights: THREE.PointLight[] = [];
+
       this.scene.traverse((obj) => {
-        if (
-          obj instanceof THREE.DirectionalLight ||
-          obj instanceof THREE.SpotLight ||
-          obj instanceof THREE.PointLight
-        ) {
-          obj.castShadow = enabled;
-          if (enabled && mapSize > 0 && obj.shadow.mapSize.x !== mapSize) {
-            obj.shadow.mapSize.set(mapSize, mapSize);
-            if (obj.shadow.map) {
-              obj.shadow.map.dispose();
-              obj.shadow.map = null;
-            }
-          }
+        if (obj instanceof THREE.DirectionalLight) {
+          dirLights.push(obj);
+        } else if (obj instanceof THREE.SpotLight) {
+          spotLights.push(obj);
+        } else if (obj instanceof THREE.PointLight) {
+          pointLights.push(obj);
         } else if (obj instanceof THREE.Mesh) {
           const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
           const isTransparent = Boolean(mat && mat.transparent);
@@ -304,11 +301,63 @@ export class PerformanceManager {
           const idxCount = obj.geometry?.index ? obj.geometry.index.count : obj.geometry?.attributes?.position?.count ?? 0;
           const instCount = obj instanceof THREE.InstancedMesh ? obj.count : 1;
           const effectiveTris = (idxCount / 3) * instCount;
-          const isUltraDense = effectiveTris > 85_000;
+          const isUltraDense = effectiveTris > 110_000;
           obj.castShadow = enabled && !isTransparent && !isHeavyScatter && !isUltraDense;
           obj.receiveShadow = enabled && !isTransparent;
         }
       });
+
+      // Budget shadow casters cleanly to prevent N * 6 cube-map shadow passes from stalling GPUs:
+      // Allow up to 1 primary visible DirectionalLight + 1 primary visible SpotLight (or 1 fallback PointLight at 512px).
+      const isEffectivelyVisible = (l: THREE.Object3D): boolean => {
+        let cur: THREE.Object3D | null = l;
+        while (cur) {
+          if (!cur.visible) return false;
+          cur = cur.parent;
+        }
+        return true;
+      };
+
+      const applyMapSize = (l: THREE.Light, targetSize: number) => {
+        if (!l.shadow) return;
+        if (targetSize > 0 && l.shadow.mapSize.x !== targetSize) {
+          l.shadow.mapSize.set(targetSize, targetSize);
+          if (l.shadow.map) {
+            l.shadow.map.dispose();
+            l.shadow.map = null;
+          }
+        }
+      };
+
+      const activeDirs = dirLights
+        .filter((l) => isEffectivelyVisible(l) && l.intensity > 0 && l.name !== '__PlugBlendNishitaSun__')
+        .sort((a, b) => b.intensity - a.intensity);
+      const activeSpots = spotLights
+        .filter((l) => isEffectivelyVisible(l) && l.intensity > 0)
+        .sort((a, b) => b.intensity - a.intensity);
+      const activePoints = pointLights
+        .filter((l) => isEffectivelyVisible(l) && l.intensity > 0)
+        .sort((a, b) => b.intensity - a.intensity);
+
+      const primaryDir = activeDirs[0] ?? dirLights.find((l) => isEffectivelyVisible(l) && l.intensity > 0) ?? null;
+      const primarySpot = activeSpots[0] ?? null;
+      const fallbackPoint = !primaryDir && !primarySpot ? (activePoints[0] ?? null) : null;
+
+      for (const l of dirLights) {
+        const cast = enabled && l === primaryDir;
+        l.castShadow = cast;
+        if (cast) applyMapSize(l, mapSize);
+      }
+      for (const l of spotLights) {
+        const cast = enabled && l === primarySpot;
+        l.castShadow = cast;
+        if (cast) applyMapSize(l, Math.min(mapSize, 1024));
+      }
+      for (const l of pointLights) {
+        const cast = enabled && l === fallbackPoint;
+        l.castShadow = cast;
+        if (cast) applyMapSize(l, Math.min(mapSize, 512));
+      }
     }
   }
 

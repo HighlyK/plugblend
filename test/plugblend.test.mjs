@@ -33,6 +33,7 @@ import {
   MaterialBuilder,
   simplifyBufferGeometry,
   applyProceduralShaderToStandardMaterial,
+  VolumeRaymarchController,
 } from '../dist/three.js';
 import {
   PerformanceManager,
@@ -42,6 +43,8 @@ import {
 } from '../dist/performance.js';
 import {
   ConstraintSolver,
+  OceanController,
+  ParticleController,
   PhysicsController,
   ScrollSyncController,
 } from '../dist/controls.js';
@@ -1257,5 +1260,330 @@ test('13. Blender 5.2 Lion Splash: Hair Curves (CV), Surface Deform, Rigify Pose
   assert.ok(dist < 0.05, `Expected posed Eye.003 center to match world-space EyeFill (<5cm), got ${dist.toFixed(4)}m`);
 
   assert.ok(built.proceduralMaterials >= 6, `Expected >=6 compiled WebGL procedural materials, got ${built.proceduralMaterials}`);
+  tracker.disposeAll();
+});
+
+test('14. v1.1 Upgrades: OpenVDB Raymarcher, OceanModifierData FFT, Ballistic Particles, Multi-Armature Isolation, Camera.lens & SSS Skin', async () => {
+  const tracker = new ResourceTracker();
+
+  // 14a. WebGL2 3D Volumetric Raymarching (`VolumeRaymarchController`)
+  const volRoot = new THREE.Group();
+  const volCtrl = new VolumeRaymarchController(
+    volRoot,
+    [
+      {
+        objectName: 'OpenVDB_Plume',
+        nodeId: 0,
+        source: 'OPENVDB',
+        filepath: '//fireball.vdb',
+        isSequence: true,
+        frameStart: 1,
+        frameDuration: 48,
+        materialId: null,
+        shader: {
+          nodeType: 'ShaderNodeVolumePrincipled',
+          density: 1.8,
+          color: [0.32, 0.3, 0.28],
+          anisotropy: 0.35,
+          emissionStrength: 0.8,
+          emissionColor: [1.0, 0.42, 0.1],
+          blackbodyIntensity: 1.25,
+          blackbodyTint: [1.0, 0.88, 0.65],
+          temperature: 1600,
+        },
+        boundsMinYUp: [-2, 0, -2],
+        boundsMaxYUp: [2, 4, 2],
+        matrixWorldYUp: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -5, 1],
+      },
+    ],
+    tracker,
+  );
+  assert.equal(volCtrl.count, 1, 'Expected VolumeRaymarchController to mount 1 WebGL2 raymarched volume');
+  const testCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100);
+  testCam.position.set(0, 2, 6);
+  testCam.updateMatrixWorld(true);
+  volCtrl.update(0.033, testCam);
+
+  // 14b. Real-time Phillips-spectrum OceanModifierData (`OceanController`)
+  const oceanGeo = new THREE.PlaneGeometry(40, 40, 16, 16);
+  oceanGeo.rotateX(-Math.PI / 2);
+  tracker.trackGeometry(oceanGeo);
+  const oceanMat = new THREE.MeshStandardMaterial({ color: 0x102535 });
+  tracker.trackMaterial(oceanMat);
+  const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
+  oceanMesh.name = 'OceanSurface';
+  volRoot.add(oceanMesh);
+
+  const oceanCtrl = new OceanController(volRoot, [
+    {
+      objectName: 'OceanSurface',
+      modifierName: 'Ocean',
+      geometryMode: 'GENERATE',
+      resolution: 8,
+      spatialSize: 40,
+      size: 1.0,
+      repeatX: 1,
+      repeatY: 1,
+      windVelocity: 22.0,
+      waveScale: 1.2,
+      choppiness: 1.0,
+      waveDirection: 0.3,
+      waveAlignment: 1.0,
+      damp: 0.5,
+      smallestWave: 0.05,
+      depth: 200,
+      foamCoverage: 0.2,
+      time: 1.0,
+      seed: 7,
+    },
+  ]);
+  assert.equal(oceanCtrl.count, 1);
+  const posAttr = oceanGeo.getAttribute('position');
+  const yBefore = posAttr.getY(100);
+  assert.equal(oceanCtrl.update(0.25), true);
+  const yAfter = posAttr.getY(100);
+  assert.ok(Number.isFinite(yAfter) && Math.abs(yAfter - yBefore) > 1e-4, 'Expected live Phillips wave vertical displacement');
+
+  // 14c. GPU-Instanced Ballistic ParticleSystem (`ParticleController`)
+  const ptclCtrl = await ParticleController.create({
+    root: volRoot,
+    emitters: [
+      {
+        objectName: 'SandCascade',
+        name: 'SandParticles',
+        isHair: false,
+        count: 120,
+        startFrame: 1,
+        endFrame: 60,
+        lifetime: 40,
+        lifetimeRandom: 0.2,
+        normalVelocity: 2.5,
+        randomVelocity: 0.8,
+        size: 0.12,
+        randSize: 0.3,
+        gravityFactor: 1.0,
+        seed: 19,
+        prototypeMeshId: null,
+        prototypeMaterialIds: [],
+        spawnPositionsYUp: new Float32Array([0, 5, 0, 1, 5, 0, -1, 5, 0, 0, 5, 1]),
+        spawnNormalsYUp: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]),
+      },
+    ],
+    meshesById: new Map(),
+    materialsById: new Map(),
+    imagesById: new Map(),
+    geomOpt: new GeometryOptimizer(tracker),
+    matBuilder: new MaterialBuilder(tracker),
+    tracker,
+    fps: 24,
+  });
+  assert.equal(ptclCtrl.count, 1);
+  assert.equal(ptclCtrl.update(0.1), true);
+
+  // 14d. Multi-Armature Shared Bone Name Isolation + Animated Camera.lens + SSS Physical Skin Material
+  const idMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const triPos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const triNorm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  const triIdx = new Uint16Array([0, 1, 2]);
+  const triJoints = new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const triWeights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+
+  const syntheticParsed = {
+    header: {
+      format: 'modern',
+      headerSize: 17,
+      pointerSize: 8,
+      endianness: 'little',
+      formatVersion: 1,
+      version: '0503',
+      versionNumber: 503,
+      isLargeBHead: true,
+      compression: 'none',
+    },
+    activeSceneIndex: 0,
+    images: [],
+    materials: [
+      {
+        id: 0,
+        name: 'HeroSkinSSS',
+        useNodes: true,
+        baseColorFactor: [0.78, 0.56, 0.44, 1],
+        metallicFactor: 0,
+        roughnessFactor: 0.48,
+        emissiveFactor: [0, 0, 0],
+        emissiveStrength: 1,
+        alphaMode: 'OPAQUE',
+        alphaCutoff: 0.5,
+        doubleSided: true,
+        transmissionFactor: 0,
+        ior: 1.4,
+        clearcoatFactor: 0,
+        clearcoatRoughness: 0.03,
+        specularFactor: 0.5,
+        subsurfaceWeight: 0.45,
+        subsurfaceScale: 0.04,
+        subsurfaceRadius: [1.0, 0.28, 0.14],
+        sheenWeight: 0.15,
+        sheenRoughness: 0.6,
+        baseColorImageId: null,
+        baseColorTransform: null,
+        normalImageId: null,
+        normalScale: 1,
+        metallicImageId: null,
+        roughnessImageId: null,
+        occlusionImageId: null,
+        occlusionStrength: 1,
+        emissiveImageId: null,
+        nodeTypes: ['ShaderNodeBsdfPrincipled'],
+        missingExternalTextures: [],
+        proceduralShader: null,
+      },
+    ],
+    meshes: [
+      {
+        id: 0,
+        cacheKey: 'skin:shared_char',
+        name: 'SharedCharMesh',
+        layout: 'modern-soa',
+        vertexCount: 3,
+        polygonCount: 1,
+        triangleCount: 1,
+        hasUVs: false,
+        hasVertexColors: false,
+        hasSkinning: true,
+        shapeKeyNames: [],
+        shapeKeyDefaults: [],
+        materialIds: [0],
+        primitives: [
+          {
+            materialSlot: 0,
+            positions: triPos,
+            normals: triNorm,
+            uvs: null,
+            colors: null,
+            joints: triJoints,
+            weights: triWeights,
+            morphTargets: [],
+            indices: triIdx,
+          },
+        ],
+      },
+    ],
+    cameras: [
+      {
+        id: 0,
+        name: 'LensCam',
+        type: 'perspective',
+        lens: 35,
+        sensorWidth: 36,
+        sensorHeight: 24,
+        sensorFit: 0,
+        orthoScale: 6,
+        shiftX: 0,
+        shiftY: 0,
+        clipStart: 0.1,
+        clipEnd: 1000,
+        dof: {
+          enabled: false,
+          focusDistance: 10,
+          focusObjectName: null,
+          apertureFstop: 2.8,
+          apertureBlades: 0,
+          apertureRatio: 1,
+          apertureRotation: 0,
+        },
+      },
+    ],
+    lights: [],
+    worlds: [],
+    armatures: [
+      { id: 0, name: 'RigA', bones: [{ name: 'spine_01', parentIndex: -1, localMatrixYUp: new Float32Array(idMat) }] },
+      { id: 1, name: 'RigB', bones: [{ name: 'spine_01', parentIndex: -1, localMatrixYUp: new Float32Array(idMat) }] },
+    ],
+    scenes: [
+      {
+        id: 0,
+        name: 'Scene',
+        activeCameraNodeId: 4,
+        worldId: null,
+        renderWidth: 1280,
+        renderHeight: 720,
+        worldColor: [0.05, 0.05, 0.05],
+        colorManagement: { viewTransform: 'AgX', look: 'None', exposure: 0, exposureMultiplier: 1, gamma: 1, displayDevice: 'sRGB' },
+        timeline: { fps: 24, fpsBase: 1, effectiveFps: 24, startFrame: 1, endFrame: 60, currentFrame: 1, renderEngine: 'BLENDER_EEVEE' },
+        compositor: null,
+        rigidBodyWorld: null,
+        collections: [],
+        customProperties: {},
+        nodes: [
+          { id: 0, name: 'RigA', blenderType: 'ARMATURE', parentId: -1, localMatrixYUp: new Float32Array(idMat), meshId: null, materialIds: [], cameraId: null, lightId: null, armatureId: 0, skin: null, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+          { id: 1, name: 'RigB', blenderType: 'ARMATURE', parentId: -1, localMatrixYUp: new Float32Array(idMat), meshId: null, materialIds: [], cameraId: null, lightId: null, armatureId: 1, skin: null, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+          { id: 2, name: 'CharA', blenderType: 'MESH', parentId: 0, localMatrixYUp: new Float32Array(idMat), meshId: 0, materialIds: [0], cameraId: null, lightId: null, armatureId: null, skin: { armatureNodeId: 0, armatureId: 0, inverseBindMatrices: new Float32Array(idMat), boneIndices: [0] }, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+          { id: 3, name: 'CharB', blenderType: 'MESH', parentId: 1, localMatrixYUp: new Float32Array(idMat), meshId: 0, materialIds: [0], cameraId: null, lightId: null, armatureId: null, skin: { armatureNodeId: 1, armatureId: 1, inverseBindMatrices: new Float32Array(idMat), boneIndices: [0] }, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+          { id: 4, name: 'LensCam', blenderType: 'CAMERA', parentId: -1, localMatrixYUp: new Float32Array(idMat), meshId: null, materialIds: [], cameraId: 0, lightId: null, armatureId: null, skin: null, collections: [], modifiers: [], hidden: false, visibleViewport: true, visibleRender: true, customProperties: {} },
+        ],
+        geoNodesBatches: [],
+        geoNodesPrograms: [],
+        fluidSimulations: [],
+        curvePaths: [],
+        pointCaches: [],
+        rigidBodies: [],
+        constraints: [],
+      },
+    ],
+    animations: [
+      {
+        name: 'RigA_Action',
+        format: 'slotted',
+        duration: 1.0,
+        tracks: [{ targetType: 'bone', targetNodeId: 0, targetName: 'RigA', boneName: 'spine_01', property: 'rotation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 0, 0.3827, 0, 0.9239]), interpolation: 'LINEAR' }],
+      },
+      {
+        name: 'RigB_Action',
+        format: 'slotted',
+        duration: 1.0,
+        tracks: [{ targetType: 'bone', targetNodeId: 1, targetName: 'RigB', boneName: 'spine_01', property: 'rotation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 0, -0.3827, 0, 0.9239]), interpolation: 'LINEAR' }],
+      },
+      {
+        name: 'Camera_RackLens',
+        format: 'slotted',
+        duration: 1.0,
+        tracks: [{ targetType: 'camera', targetNodeId: 4, targetName: 'LensCam', property: 'lens', times: new Float32Array([0, 1]), values: new Float32Array([24, 85]), interpolation: 'LINEAR' }],
+      },
+    ],
+    warnings: [],
+    stats: {
+      inputBytes: 0, uncompressedBytes: 0, parseMs: 1, sceneCount: 1, objectCount: 5, meshCount: 1,
+      primitiveCount: 1, vertexCount: 3, triangleCount: 1, materialCount: 1, proceduralMaterialCount: 0,
+      imageCount: 0, packedImageCount: 0, cameraCount: 1, lightCount: 0, areaLightCount: 0,
+      armatureCount: 2, animationCount: 3, shapeKeyCount: 0, evaluatedModifierCount: 0,
+      geoNodesInstanceCount: 0, fluidDomainCount: 0, rigidBodyCount: 0, pointCacheCount: 0,
+      curveCount: 0, collectionInstanceCount: 0, constraintCount: 0, customPropertyCount: 0,
+    },
+  };
+
+  const built = await buildThreeSceneFromParsed(syntheticParsed, tracker);
+  // Multi-armature bone isolation: RigA & RigB share bone name `spine_01` but must bind DISTINCT UUIDs!
+  const clipA = built.animations.find((c) => c.name === 'RigA_Action');
+  const clipB = built.animations.find((c) => c.name === 'RigB_Action');
+  assert.ok(clipA && clipB);
+  const uuidA = clipA.tracks[0].name.split('.')[0];
+  const uuidB = clipB.tracks[0].name.split('.')[0];
+  assert.notEqual(uuidA, uuidB, 'Multi-armature rigs sharing bone name spine_01 must bind distinct THREE.Bone UUIDs');
+
+  // Animated Camera.lens -> fov KeyframeTrack
+  const camClip = built.animations.find((c) => c.name === 'Camera_RackLens');
+  assert.ok(camClip && camClip.tracks[0].name.endsWith('.fov'), 'Expected Camera.lens F-Curve compiled to .fov track');
+  assert.ok(camClip.tracks[0].values[0] > camClip.tracks[0].values[1], '24mm lens must produce wider FOV than 85mm lens');
+
+  // Expanded bounding-sphere frustum culling on SkinnedMesh + SSS MeshPhysicalMaterial
+  const charA = built.objectsByName.get('CharA');
+  assert.ok(charA instanceof THREE.SkinnedMesh);
+  assert.equal(charA.frustumCulled, true);
+  assert.ok(charA.boundingSphere && charA.boundingSphere.radius >= 4.0);
+  const sssMat = built.materialsByName.get('HeroSkinSSS');
+  assert.ok(sssMat instanceof THREE.MeshPhysicalMaterial, 'Expected SSS + Sheen material built as MeshPhysicalMaterial');
+  assert.ok(sssMat.sheen > 0.1 && sssMat.thickness > 0.1);
+
   tracker.disposeAll();
 });

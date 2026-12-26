@@ -4,22 +4,62 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b0c0f" />
-    <meta name="description" content="PlugBlend is a JavaScript/TypeScript library and framework for loading and rendering native Blender (.blend) files directly in websites — making 3D websites and cinematic web experiences effortless with zero GLB conversion." />
+    <meta name="robots" content="index, follow" />
+    <meta name="author" content="BhoneMinThantZ" />
+    <meta name="description" content="PlugBlend is a pure-TypeScript JavaScript library and Three.js loader for rendering native Blender (.blend) files directly in websites — zero GLB export, zero Blender binary, Web Worker powered." />
+    <meta name="keywords" content="plugblend, blend loader, three.js blend loader, load blend file in browser, blender to web, blender to three.js, react three fiber blend, native blend parser, webgl blender viewer, no glb, geometry nodes webgl, blender 5.0 web" />
     <link rel="canonical" href="https://highlyk.github.io/plugblend/" />
     <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="shortcut icon" href="./favicon.ico" />
     <link rel="apple-touch-icon" sizes="192x192" href="./apple-touch-icon.png" />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="PlugBlend" />
     <meta property="og:url" content="https://highlyk.github.io/plugblend/" />
-    <meta property="og:title" content="PlugBlend — Library & Framework for Native .blend 3D & Cinematic Websites" />
-    <meta property="og:description" content="Load and render native Blender (.blend) files directly in websites for interactive 3D sites and cinematic scroll-driven experiences. Zero GLB conversion." />
+    <meta property="og:title" content="PlugBlend — Load Native Blender (.blend) Files in Three.js &amp; WebGL (Zero GLB)" />
+    <meta property="og:description" content="Drop any .blend file (Blender 2.7x–5.3+) and render it live in the browser via Web Workers — meshes, Principled BSDF, Hair Curves, Geometry Nodes, volumes &amp; physics with zero GLB conversion." />
     <meta property="og:image" content="https://highlyk.github.io/plugblend/social-preview.png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="PlugBlend — Native Blender .blend files rendered directly in WebGL and Three.js without GLB conversion" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="PlugBlend — Native .blend Library & Framework for 3D & Cinematic Websites" />
-    <meta name="twitter:description" content="Build 3D websites and cinematic web experiences straight from native Blender (.blend) files. Zero GLB export." />
+    <meta name="twitter:title" content="PlugBlend — Native Blender (.blend) Loader for Three.js &amp; the Web" />
+    <meta name="twitter:description" content="Load and render native Blender (.blend) files straight in JavaScript &amp; Three.js. Zero GLB conversion, zero Blender binary." />
     <meta name="twitter:image" content="https://highlyk.github.io/plugblend/social-preview.png" />
-    <title>PlugBlend — Native .blend Web Showcase &amp; Testbench</title>
+    <title>PlugBlend — Native Blender (.blend) WebGL Playground &amp; Three.js Loader</title>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "PlugBlend Playground",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Web Browser",
+            "url": "https://highlyk.github.io/plugblend/",
+            "image": "https://highlyk.github.io/plugblend/social-preview.png",
+            "description": "Interactive client-side WebGL viewer and inspector for native Blender (.blend) files powered by PlugBlend — zero GLB conversion and zero server upload.",
+            "softwareVersion": "1.1.0",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          },
+          {
+            "@type": "SoftwareSourceCode",
+            "name": "plugblend",
+            "codeRepository": "https://github.com/HighlyK/plugblend",
+            "url": "https://www.npmjs.com/package/plugblend",
+            "programmingLanguage": ["TypeScript", "JavaScript", "GLSL"],
+            "runtimePlatform": "Web Browser, Node.js, Vite, Three.js, React Three Fiber",
+            "license": "https://opensource.org/licenses/MIT",
+            "version": "1.1.0",
+            "description": "Pure-TypeScript library and Three.js loader for parsing and rendering native Blender (.blend) binary files directly in the browser without GLB/glTF export."
+          }
+        ]
+      }
+    </script>
   </head>
   <body>
     <div id="app">
@@ -30,7 +70,7 @@
             <img class="brand-mark" src="./logo-64.png" alt="PlugBlend logo" width="26" height="26" />
             <span class="brand-name">plug<span class="brand-accent">blend</span></span>
             <span class="brand-js">JS</span>
-            <span class="brand-ver">1.0</span>
+            <span class="brand-ver">1.1</span>
           </div>
 
           <span class="sep"></span>
@@ -79,7 +119,7 @@
               <path d="M1 3h14v10H8V6H6v7H1V3z"/>
             </svg>
             <span>npm</span>
-            <span class="npm-ver">v1.0.1</span>
+            <span class="npm-ver">v1.1.0</span>
           </a>
           <a class="btn btn-ghost" href="https://github.com/HighlyK/plugblend" target="_blank" rel="noreferrer">GitHub</a>
         </div>

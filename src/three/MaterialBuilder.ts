@@ -428,9 +428,13 @@ export class MaterialBuilder {
       return volMat;
     }
 
+    const sssWeight = pm.subsurfaceWeight ?? 0;
+    const sheenWeight = pm.sheenWeight ?? 0;
     const needsPhysical =
       pm.transmissionFactor > 0.001 ||
       pm.clearcoatFactor > 0.001 ||
+      sssWeight > 0.001 ||
+      sheenWeight > 0.001 ||
       Math.abs(pm.ior - 1.5) > 0.001;
 
     const [baseTex, normalTex, roughTex, metTex, occTex, emisTex] = await Promise.all([
@@ -526,8 +530,54 @@ export class MaterialBuilder {
           clearcoat: isGlassOrRefraction ? Math.max(pm.clearcoatFactor, 1.0) : pm.clearcoatFactor,
           clearcoatRoughness: isGlassOrRefraction ? Math.min(0.04, pm.roughnessFactor) : pm.clearcoatRoughness,
           specularIntensity: isGlassOrRefraction ? 1.0 : pm.specularFactor * 2.0,
+          ...(sheenWeight > 0.001
+            ? {
+                sheen: sheenWeight,
+                sheenRoughness: pm.sheenRoughness ?? 0.5,
+              }
+            : {}),
+          ...(sssWeight > 0.001
+            ? {
+                thickness: Math.max(0.15, (pm.subsurfaceScale ?? 0.05) * 6.0),
+                attenuationDistance: Math.max(0.2, (pm.subsurfaceScale ?? 0.05) * 8.0),
+                attenuationColor: new THREE.Color().setRGB(
+                  Math.min(1, pm.subsurfaceRadius?.[0] ?? 1.0),
+                  Math.min(1, pm.subsurfaceRadius?.[1] ?? 0.25),
+                  Math.min(1, pm.subsurfaceRadius?.[2] ?? 0.12),
+                  THREE.LinearSRGBColorSpace,
+                ),
+              }
+            : {}),
         })
       : new THREE.MeshStandardMaterial(commonParams);
+
+    // Lightweight wrap-lighting + back-lit Subsurface Scattering GLSL hook for organic skin/wax/foliage
+    // (only when not overwritten by a full procedural shader graph onBeforeCompile!)
+    if (sssWeight > 0.001 && !pm.proceduralShader?.isProcedural && mat instanceof THREE.MeshStandardMaterial) {
+      const sssRad = pm.subsurfaceRadius ?? [1.0, 0.28, 0.14];
+      const rSum = Math.max(0.001, Math.max(sssRad[0], sssRad[1], sssRad[2]));
+      const tint = new THREE.Vector3(
+        Math.min(1, sssRad[0] / rSum),
+        Math.min(1, sssRad[1] / rSum),
+        Math.min(1, sssRad[2] / rSum),
+      );
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uBlendSssWeight = { value: Math.min(1.0, sssWeight) };
+        shader.uniforms.uBlendSssTint = { value: tint };
+        shader.fragmentShader =
+          `uniform float uBlendSssWeight;\nuniform vec3 uBlendSssTint;\n` + shader.fragmentShader;
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <lights_fragment_end>',
+          `#include <lights_fragment_end>
+           {
+             float sssViewRim = pow(1.0 - saturate(dot(normalize(geometryNormal), normalize(geometryViewDir))), 2.2);
+             vec3 sssTintColor = diffuseColor.rgb * uBlendSssTint;
+             reflectedLight.directDiffuse += sssTintColor * (uBlendSssWeight * 0.26) * (0.45 + 0.55 * sssViewRim);
+           }`,
+        );
+      };
+      mat.customProgramCacheKey = () => `plugblend-sss-${sssWeight.toFixed(2)}`;
+    }
 
     mat.userData.blenderMaterial = {
       id: pm.id,

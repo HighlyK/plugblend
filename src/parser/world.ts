@@ -5,6 +5,7 @@ import type {
   BlendSkySettings,
   BlendWorldBranch,
   BlendWorldData,
+  ColorRampStop,
 } from '../core/types.js';
 
 interface WorldSocket {
@@ -161,7 +162,11 @@ export function extractWorlds(
           const src = nodes.get(lk.fromNode);
           if (!src) return { node: undefined, strengthScale: 1, colorScale: [1, 1, 1] };
 
-          if (src.idname === 'ShaderNodeTexEnvironment' || src.idname === 'ShaderNodeTexSky') {
+          if (
+            src.idname === 'ShaderNodeTexEnvironment' ||
+            src.idname === 'ShaderNodeTexSky' ||
+            src.idname === 'ShaderNodeValToRGB'
+          ) {
             return { node: src, strengthScale: 1, colorScale: [1, 1, 1] };
           }
 
@@ -231,6 +236,50 @@ export function extractWorlds(
               };
             }
 
+            if (colorSrc?.idname === 'ShaderNodeValToRGB' && colorSrc.storagePtr !== 0n) {
+              const band = readPointerStruct(file, colorSrc.storagePtr, 'ColorBand', treeOwner);
+              if (band) {
+                const tot = Math.max(0, Math.min(32, band.int('tot', 0)));
+                const dataField = band.field('data');
+                const cbStruct = file.dna.structsByName.get('CBData');
+                const stops: ColorRampStop[] = [];
+                if (dataField && cbStruct && tot > 0) {
+                  const rOff = cbStruct.fieldMap.get('r')?.offset ?? 0;
+                  const gOff = cbStruct.fieldMap.get('g')?.offset ?? 4;
+                  const bOff = cbStruct.fieldMap.get('b')?.offset ?? 8;
+                  const aOff = cbStruct.fieldMap.get('a')?.offset ?? 12;
+                  const posOff = cbStruct.fieldMap.get('pos')?.offset ?? 16;
+                  const le = file.header.endianness === 'little';
+                  const { view: cbView, offset: cbBase } = file.source.sliceView(
+                    band.baseOffset + dataField.offset,
+                    tot * cbStruct.size,
+                  );
+                  for (let i = 0; i < tot; i++) {
+                    const elemOff = cbBase + i * cbStruct.size;
+                    stops.push({
+                      position: cbView.getFloat32(elemOff + posOff, le),
+                      color: [
+                        Math.max(0, cbView.getFloat32(elemOff + rOff, le)),
+                        Math.max(0, cbView.getFloat32(elemOff + gOff, le)),
+                        Math.max(0, cbView.getFloat32(elemOff + bOff, le)),
+                        Math.max(0, Math.min(1, cbView.getFloat32(elemOff + aOff, le))),
+                      ],
+                    });
+                  }
+                  stops.sort((a, b) => a.position - b.position);
+                }
+                if (stops.length >= 2) {
+                  const mid = stops[Math.floor(stops.length / 2)].color;
+                  return {
+                    kind: 'gradient',
+                    color: [mid[0], mid[1], mid[2]],
+                    strength,
+                    gradientStops: stops,
+                  };
+                }
+              }
+            }
+
             if (colorSrc?.idname === 'ShaderNodeTexSky') {
               const skyStor =
                 colorSrc.storagePtr !== 0n
@@ -240,14 +289,23 @@ export function extractWorlds(
               const dirArr = skyStor?.floatArray('sun_direction') ?? [];
               const sunElevation = skyStor?.float('sun_elevation', 0.2618) ?? 0.2618; // ~15 deg
               const sunRotation = skyStor?.float('sun_rotation', 0) ?? 0;
-              const sunDirection: [number, number, number] =
-                dirArr.length >= 3 && Math.hypot(dirArr[0], dirArr[1], dirArr[2]) > 1e-4
-                  ? [dirArr[0], dirArr[1], dirArr[2]]
-                  : [
-                      Math.cos(sunElevation) * Math.sin(sunRotation),
-                      Math.cos(sunElevation) * Math.cos(sunRotation),
-                      Math.sin(sunElevation),
-                    ];
+              // In Blender 2.9–5.3, Nishita / Single-Scattering (2) & Multiple-Scattering (3)
+              // parameterize the sun via sun_elevation + sun_rotation while leaving sun_direction at [0,0,1].
+              const isPhysicalSky = modelCode >= 2;
+              const hasExplicitDir =
+                !isPhysicalSky &&
+                dirArr.length >= 3 &&
+                Math.hypot(dirArr[0], dirArr[1], dirArr[2]) > 1e-4;
+              const sunDirection: [number, number, number] = hasExplicitDir
+                ? [dirArr[0], dirArr[1], dirArr[2]]
+                : [
+                    Math.cos(sunElevation) * Math.sin(sunRotation),
+                    Math.cos(sunElevation) * Math.cos(sunRotation),
+                    Math.sin(sunElevation),
+                  ];
+              const dustDensity = skyStor?.has('aerosol_density')
+                ? skyStor.float('aerosol_density', 1.0)
+                : skyStor?.float('dust_density', 1.0) ?? 1.0;
               return {
                 kind: 'sky',
                 color: fallbackColor,
@@ -260,7 +318,7 @@ export function extractWorlds(
                   sunIntensity: skyStor?.float('sun_intensity', 1.0) ?? 1.0,
                   altitude: skyStor?.float('altitude', 0) ?? 0,
                   airDensity: skyStor?.float('air_density', 1.0) ?? 1.0,
-                  dustDensity: skyStor?.float('dust_density', 1.0) ?? 1.0,
+                  dustDensity,
                   ozoneDensity: skyStor?.float('ozone_density', 1.0) ?? 1.0,
                   turbidity: skyStor?.float('turbidity', 2.2) ?? 2.2,
                   groundAlbedo: skyStor?.float('ground_albedo', 0.3) ?? 0.3,

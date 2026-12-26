@@ -16,8 +16,30 @@ import type {
   BlendWarning,
   GeoNodesInstanceBatch,
   ParsedGeoNodesProgram,
+  ParsedOceanSurface,
   RawMeshData,
 } from '../core/types.js';
+
+export interface RawParticleEmitterInfo {
+  objectName: string;
+  name: string;
+  isHair: boolean;
+  count: number;
+  startFrame: number;
+  endFrame: number;
+  lifetime: number;
+  lifetimeRandom: number;
+  normalVelocity: number;
+  randomVelocity: number;
+  size: number;
+  randSize: number;
+  gravityFactor: number;
+  seed: number;
+  prototypeObjectAddress: bigint;
+  prototypeMeshAddress: bigint;
+  spawnPositionsYUp: Float32Array;
+  spawnNormalsYUp: Float32Array;
+}
 import type { EditableMeshGeometry, EditableMeshPolygon } from '../extensions/ModifierEvaluator.js';
 import { defaultExtensionRegistry, type PlugBlendExtensionRegistry } from '../extensions/registry.js';
 
@@ -2284,6 +2306,297 @@ function applyLatticeModifier(
   };
 }
 
+/**
+ * Pure-TS Ocean Modifier (`OceanModifierData`).
+ * Generates or displaces a subdivided Phillips/Gerstner ocean grid matching Blender's
+ * `spatial_size`, `size`, `repeat_x/y`, `resolution`, `wind_velocity`, `wave_scale`,
+ * and `chop_amount`, and emits a live `ParsedOceanSurface` descriptor for `OceanController`.
+ */
+function applyOceanModifier(
+  mesh: RawMeshData,
+  mod: StructReader,
+  obj: BlendObjectData,
+  modName: string,
+): { mesh: RawMeshData; surface: ParsedOceanSurface } {
+  const geoModeCode = mod.int('geometry_mode', 0); // 0=GENERATE, 1=DISPLACE
+  const geometryMode = geoModeCode === 1 ? 'DISPLACE' : 'GENERATE';
+  const resolution = Math.max(4, Math.min(24, mod.int('viewport_resolution', mod.int('resolution', 7))));
+  const spatialSize = Math.max(4, mod.int('spatial_size', 50));
+  const size = Math.max(0.05, mod.float('size', 1.0));
+  const repeatX = Math.max(1, Math.min(8, mod.int('repeat_x', 1)));
+  const repeatY = Math.max(1, Math.min(8, mod.int('repeat_y', 1)));
+  const windVelocity = Math.max(1, mod.float('wind_velocity', 20.0));
+  const waveScale = Math.max(0.05, mod.float('wave_scale', 1.0));
+  const choppiness = Math.max(0, mod.float('chop_amount', 1.0));
+  const waveDirection = mod.float('wave_direction', 0);
+  const waveAlignment = Math.max(0.05, mod.float('wave_alignment', 1.0));
+  const damp = Math.max(0, Math.min(1, mod.float('damp', 0.5)));
+  const smallestWave = Math.max(0.01, mod.float('smallest_wave', 0.01));
+  const depth = Math.max(1, mod.float('depth', 200.0));
+  const foamCoverage = mod.float('foam_coverage', 0.0);
+  const time = mod.float('time', 1.0);
+  const seed = mod.int('seed', 0);
+
+  const surface: ParsedOceanSurface = {
+    objectName: obj.name,
+    modifierName: modName,
+    geometryMode,
+    resolution,
+    spatialSize,
+    size,
+    repeatX,
+    repeatY,
+    windVelocity,
+    waveScale,
+    choppiness,
+    waveDirection,
+    waveAlignment,
+    damp,
+    smallestWave,
+    depth,
+    foamCoverage,
+    time,
+    seed,
+  };
+
+  if (geometryMode === 'DISPLACE' && mesh.totVert >= 16) {
+    return { mesh, surface };
+  }
+
+  // Generate clean subdivided ocean tile grid in Blender Z-up (`XY` horizontal plane, `Z = 0`)
+  const segX = Math.max(24, Math.min(64, resolution * 4));
+  const segY = Math.max(24, Math.min(64, resolution * 4));
+  const spanX = spatialSize * size * repeatX;
+  const spanY = spatialSize * size * repeatY;
+  const vertsX = segX + 1;
+  const vertsY = segY + 1;
+  const totVert = vertsX * vertsY;
+  const totPoly = segX * segY;
+  const totLoop = totPoly * 4;
+
+  const positionsBlender = new Float32Array(totVert * 3);
+  for (let iy = 0; iy < vertsY; iy++) {
+    const v = iy / segY;
+    const by = (v - 0.5) * spanY;
+    for (let ix = 0; ix < vertsX; ix++) {
+      const u = ix / segX;
+      const bx = (u - 0.5) * spanX;
+      const idx = (iy * vertsX + ix) * 3;
+      positionsBlender[idx] = bx;
+      positionsBlender[idx + 1] = by;
+      positionsBlender[idx + 2] = 0;
+    }
+  }
+
+  const loopVerts = new Int32Array(totLoop);
+  const polyLoopStarts = new Int32Array(totPoly);
+  const polyLoopCounts = new Int32Array(totPoly);
+  const polyMatIndex = new Int16Array(totPoly);
+  const polySmooth = new Uint8Array(totPoly);
+  const loopUVsBlender = new Float32Array(totLoop * 2);
+
+  let pIdx = 0;
+  let lIdx = 0;
+  for (let iy = 0; iy < segY; iy++) {
+    for (let ix = 0; ix < segX; ix++) {
+      const a = iy * vertsX + ix;
+      const b = a + 1;
+      const c = a + vertsX + 1;
+      const d = a + vertsX;
+      polyLoopStarts[pIdx] = lIdx;
+      polyLoopCounts[pIdx] = 4;
+      polyMatIndex[pIdx] = 0;
+      polySmooth[pIdx] = 1;
+
+      loopVerts[lIdx] = a;
+      loopUVsBlender[lIdx * 2] = (ix / segX) * repeatX;
+      loopUVsBlender[lIdx * 2 + 1] = (iy / segY) * repeatY;
+      lIdx++;
+
+      loopVerts[lIdx] = b;
+      loopUVsBlender[lIdx * 2] = ((ix + 1) / segX) * repeatX;
+      loopUVsBlender[lIdx * 2 + 1] = (iy / segY) * repeatY;
+      lIdx++;
+
+      loopVerts[lIdx] = c;
+      loopUVsBlender[lIdx * 2] = ((ix + 1) / segX) * repeatX;
+      loopUVsBlender[lIdx * 2 + 1] = ((iy + 1) / segY) * repeatY;
+      lIdx++;
+
+      loopVerts[lIdx] = d;
+      loopUVsBlender[lIdx * 2] = (ix / segX) * repeatX;
+      loopUVsBlender[lIdx * 2 + 1] = ((iy + 1) / segY) * repeatY;
+      lIdx++;
+      pIdx++;
+    }
+  }
+
+  return {
+    mesh: {
+      ...mesh,
+      totVert,
+      totLoop,
+      totPoly,
+      positionsBlender,
+      legacyNormalsBlender: null,
+      loopVerts,
+      polyLoopStarts,
+      polyLoopCounts,
+      polyMatIndex,
+      polySmooth,
+      loopUVsBlender,
+      loopColors: null,
+      deformWeights: null,
+      shapeKeys: [],
+    },
+    surface,
+  };
+}
+
+/**
+ * Extracts live animated Emitter (`type === 0`) particle systems from `ParticleSystemModifierData`
+ * so `ParticleController` drives ballistic/gravity GPU-instanced particles in real time.
+ */
+function extractAnimatedParticleEmitter(
+  file: BlendFile,
+  mod: StructReader,
+  mesh: RawMeshData,
+  obj: BlendObjectData,
+  objects: Map<bigint, BlendObjectData>,
+): RawParticleEmitterInfo | null {
+  const psysPtr = mod.ptr('psys');
+  if (psysPtr === 0n || mesh.totPoly === 0) return null;
+  const psys = readPointerStruct(file, psysPtr, 'ParticleSystem', mod.ownerAddress);
+  if (!psys) return null;
+  const partPtr = psys.ptr('part');
+  if (partPtr === 0n) return null;
+  const part = readPointerStruct(file, partPtr, 'ParticleSettings', psys.ownerAddress);
+  if (!part) return null;
+
+  // type: 0 = EMITTER, 1 = HAIR
+  const partType = part.int('type', 0);
+  if (partType !== 0) return null;
+
+  const rawCount = Math.max(0, part.int('totpart', 0));
+  if (rawCount === 0) return null;
+  const count = Math.min(rawCount, 1500);
+
+  let protoObjAddr = 0n;
+  let protoMeshAddr = 0n;
+  const renAs = part.int('ren_as', 0);
+  if (renAs === 7) {
+    const dupObPtr = part.ptr('instance_object') || part.ptr('dup_ob');
+    const dupOb = dupObPtr !== 0n ? objects.get(dupObPtr) : undefined;
+    if (dupOb && dupOb.type === 'MESH' && dupOb.dataAddress !== 0n) {
+      protoObjAddr = dupOb.address;
+      protoMeshAddr = dupOb.dataAddress;
+    }
+  } else if (renAs === 8) {
+    const dupColPtr = part.ptr('instance_collection') || part.ptr('dup_group');
+    const col = dupColPtr !== 0n ? readPointerStruct(file, dupColPtr, 'Collection') : null;
+    if (col) {
+      for (const go of col.listBase('gobject', 'CollectionObject')) {
+        const mem = objects.get(go.ptr('ob'));
+        if (mem && mem.type === 'MESH' && mem.dataAddress !== 0n) {
+          protoObjAddr = mem.address;
+          protoMeshAddr = mem.dataAddress;
+          break;
+        }
+      }
+    }
+  }
+
+  // Sample up to 256 world-space spawn positions & normals across the emitter mesh surface
+  const spawnCount = Math.min(256, Math.max(16, count));
+  const spawnPositionsYUp = new Float32Array(spawnCount * 3);
+  const spawnNormalsYUp = new Float32Array(spawnCount * 3);
+  const pos = mesh.positionsBlender;
+  const mW = obj.matrixWorldBlender;
+
+  const triIndices: number[] = [];
+  for (let p = 0; p < mesh.totPoly; p++) {
+    const s = mesh.polyLoopStarts[p];
+    const c = mesh.polyLoopCounts[p];
+    if (c < 3) continue;
+    const v0 = mesh.loopVerts[s];
+    for (let k = 1; k < c - 1; k++) {
+      triIndices.push(v0, mesh.loopVerts[s + k], mesh.loopVerts[s + k + 1]);
+    }
+  }
+  const triCount = Math.floor(triIndices.length / 3);
+  if (triCount === 0) return null;
+
+  let rng = ((psys.int('seed', 0) ^ rawCount ^ 0x517cc1b7) >>> 0) || 1337;
+  const rand = () => {
+    rng = (rng * 1664525 + 1013904223) >>> 0;
+    return rng / 4294967296;
+  };
+
+  for (let i = 0; i < spawnCount; i++) {
+    const ti = Math.floor(rand() * triCount) * 3;
+    const i0 = triIndices[ti] * 3;
+    const i1 = triIndices[ti + 1] * 3;
+    const i2 = triIndices[ti + 2] * 3;
+    let r1 = rand(), r2 = rand();
+    if (r1 + r2 > 1) {
+      r1 = 1 - r1;
+      r2 = 1 - r2;
+    }
+    const r0 = 1 - r1 - r2;
+    const lx = r0 * pos[i0] + r1 * pos[i1] + r2 * pos[i2];
+    const ly = r0 * pos[i0 + 1] + r1 * pos[i1 + 1] + r2 * pos[i2 + 1];
+    const lz = r0 * pos[i0 + 2] + r1 * pos[i1 + 2] + r2 * pos[i2 + 2];
+
+    // Local triangle normal
+    const ax = pos[i1] - pos[i0], ay = pos[i1 + 1] - pos[i0 + 1], az = pos[i1 + 2] - pos[i0 + 2];
+    const bx = pos[i2] - pos[i0], by = pos[i2 + 1] - pos[i0 + 1], bz = pos[i2 + 2] - pos[i0 + 2];
+    const lnx = ay * bz - az * by;
+    const lny = az * bx - ax * bz;
+    const lnz = ax * by - ay * bx;
+
+    // World transform (Blender Z-up -> Y-up)
+    const wx = mW[0] * lx + mW[4] * ly + mW[8] * lz + mW[12];
+    const wy = mW[1] * lx + mW[5] * ly + mW[9] * lz + mW[13];
+    const wz = mW[2] * lx + mW[6] * ly + mW[10] * lz + mW[14];
+    spawnPositionsYUp[i * 3] = wx;
+    spawnPositionsYUp[i * 3 + 1] = wz;
+    spawnPositionsYUp[i * 3 + 2] = -wy;
+
+    const wnx = mW[0] * lnx + mW[4] * lny + mW[8] * lnz;
+    const wny = mW[1] * lnx + mW[5] * lny + mW[9] * lnz;
+    const wnz = mW[2] * lnx + mW[6] * lny + mW[10] * lnz;
+    const nLen = Math.hypot(wnx, wny, wnz) || 1;
+    spawnNormalsYUp[i * 3] = wnx / nLen;
+    spawnNormalsYUp[i * 3 + 1] = wnz / nLen;
+    spawnNormalsYUp[i * 3 + 2] = -wny / nLen;
+  }
+
+  const effPtr = part.ptr('effector_weights');
+  const eff = effPtr !== 0n ? readPointerStruct(file, effPtr, 'EffectorWeights', part.ownerAddress) : null;
+  const gravityFactor = eff ? eff.float('global_gravity', 1.0) : 1.0;
+
+  return {
+    objectName: obj.name,
+    name: part.idName(true) || psys.string('name') || 'ParticleEmitter',
+    isHair: false,
+    count,
+    startFrame: part.float('sta', 1),
+    endFrame: Math.max(part.float('sta', 1) + 1, part.float('end', 120)),
+    lifetime: Math.max(4, part.float('lifetime', 50)),
+    lifetimeRandom: Math.max(0, Math.min(0.95, part.float('randlife', 0))),
+    normalVelocity: part.float('normfac', 1.0),
+    randomVelocity: Math.abs(part.float('randfac', 0.25)),
+    size: Math.max(0.01, part.float('size', 0.08)),
+    randSize: Math.max(0, Math.min(0.95, part.float('randsize', 0.2))),
+    gravityFactor,
+    seed: psys.int('seed', 0),
+    prototypeObjectAddress: protoObjAddr,
+    prototypeMeshAddress: protoMeshAddr,
+    spawnPositionsYUp,
+    spawnNormalsYUp,
+  };
+}
+
 export function evaluateObjectModifiers(
   file: BlendFile,
   obj: BlendObjectData,
@@ -2301,19 +2614,45 @@ export function evaluateObjectModifiers(
   evaluatedCount: number;
   geoNodesBatches: GeoNodesInstanceBatch[];
   geoNodesPrograms: ParsedGeoNodesProgram[];
+  oceanSurfaces: ParsedOceanSurface[];
+  particleEmitters: RawParticleEmitterInfo[];
 } {
   const obBlock = resolveBlock(file, obj.address, obj.address);
   if (!obBlock) {
-    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [], geoNodesPrograms: [] };
+    return {
+      mesh: baseMesh,
+      modified: false,
+      evaluatedCount: 0,
+      geoNodesBatches: [],
+      geoNodesPrograms: [],
+      oceanSurfaces: [],
+      particleEmitters: [],
+    };
   }
   const obReader = readBlockStruct(file, obBlock);
   if (!obReader) {
-    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [], geoNodesPrograms: [] };
+    return {
+      mesh: baseMesh,
+      modified: false,
+      evaluatedCount: 0,
+      geoNodesBatches: [],
+      geoNodesPrograms: [],
+      oceanSurfaces: [],
+      particleEmitters: [],
+    };
   }
 
   const modReaders = obReader.listBase('modifiers');
   if (modReaders.length === 0) {
-    return { mesh: baseMesh, modified: false, evaluatedCount: 0, geoNodesBatches: [], geoNodesPrograms: [] };
+    return {
+      mesh: baseMesh,
+      modified: false,
+      evaluatedCount: 0,
+      geoNodesBatches: [],
+      geoNodesPrograms: [],
+      oceanSurfaces: [],
+      particleEmitters: [],
+    };
   }
 
   let current = baseMesh;
@@ -2321,6 +2660,8 @@ export function evaluateObjectModifiers(
   let evaluatedCount = 0;
   const geoNodesBatches: GeoNodesInstanceBatch[] = [];
   const geoNodesPrograms: ParsedGeoNodesProgram[] = [];
+  const oceanSurfaces: ParsedOceanSurface[] = [];
+  const particleEmitters: RawParticleEmitterInfo[] = [];
 
   for (let i = 0; i < modReaders.length; i++) {
     const mr = modReaders[i];
@@ -2449,14 +2790,36 @@ export function evaluateObjectModifiers(
         if (modInfo) modInfo.evaluated = true;
         break;
       case 'ParticleSystemModifierData': {
-        const psBatches = evaluateParticleSystemModifier(file, mr, current, obj, objects);
-        if (psBatches.length > 0) {
-          geoNodesBatches.push(...psBatches);
+        const emitter = extractAnimatedParticleEmitter(file, mr, current, obj, objects);
+        if (emitter) {
+          particleEmitters.push(emitter);
           evaluatedCount++;
           if (modInfo) modInfo.evaluated = true;
+        } else {
+          const psBatches = evaluateParticleSystemModifier(file, mr, current, obj, objects);
+          if (psBatches.length > 0) {
+            geoNodesBatches.push(...psBatches);
+            evaluatedCount++;
+            if (modInfo) modInfo.evaluated = true;
+          }
         }
         break;
       }
+      case 'OceanModifierData': {
+        const oceanRes = applyOceanModifier(current, mr, obj, modName);
+        current = oceanRes.mesh;
+        oceanSurfaces.push(oceanRes.surface);
+        modified = true;
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
+      }
+      case 'ClothModifierData':
+      case 'SoftbodyModifierData':
+        // Evaluated dynamically via extracted `PTCacheMem` vertex-frame caches + live Verlet `PhysicsController`
+        evaluatedCount++;
+        if (modInfo) modInfo.evaluated = true;
+        break;
       case 'NodesModifierData': {
         const ngAddr = mr.ptr('node_group');
         const ngReader = ngAddr !== 0n ? readPointerStruct(file, ngAddr, 'bNodeTree', mr.ownerAddress) : null;
@@ -2572,5 +2935,13 @@ export function evaluateObjectModifiers(
     }
   }
 
-  return { mesh: current, modified, evaluatedCount, geoNodesBatches, geoNodesPrograms };
+  return {
+    mesh: current,
+    modified,
+    evaluatedCount,
+    geoNodesBatches,
+    geoNodesPrograms,
+    oceanSurfaces,
+    particleEmitters,
+  };
 }

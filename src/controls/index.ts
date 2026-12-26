@@ -18,7 +18,9 @@ export {
   yUpMatrixToBlender,
   type GeoNodesControllerOptions,
 } from './GeoNodesController.js';
+export { OceanController, evaluateOceanDisplacementYUp } from './OceanController.js';
 export { OrbitController } from './OrbitController.js';
+export { ParticleController } from './ParticleController.js';
 export { PhysicsController } from './PhysicsController.js';
 export { ResizeController, type ResizeControllerOptions } from './ResizeController.js';
 export {

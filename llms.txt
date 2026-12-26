@@ -7,12 +7,12 @@ PlugBlend is a pure-TypeScript 3D web library that parses native Blender (`.blen
 ## Package Entry Points (`sideEffects: false`)
 
 - `plugblend` — High-level `PlugBlendScene` drop-in canvas viewer, 9 live feature toggles, performance presets, and Three.js escape hatches (`.scene`, `.camera`, `.renderer`, `.getObject(name)`, `.onFrame(cb)`).
-- `plugblend/three` — Three.js `BlendLoader` (`extends THREE.Loader` with `load`, `loadAsync`, `parse`) plus `SceneBuilder`, `GeometryOptimizer`, `MaterialBuilder`, `WorldBuilder`. Requires `three` as a `peerDependency`.
+- `plugblend/three` — Three.js `BlendLoader` (`extends THREE.Loader` with `load`, `loadAsync`, `parse`) plus `SceneBuilder`, `GeometryOptimizer`, `MaterialBuilder`, `WorldBuilder`, `VolumeRaymarchController`. Requires `three` as a `peerDependency`.
 - `plugblend/core` — 100% engine-agnostic `.blend` parser (`parseBlend`, `parseBlendFile`, `BlendWorkerParser`) with **zero Three.js imports** (safe for Babylon.js, PlayCanvas, WebGPU, or Node.js).
 - `plugblend/vite` — Zero-config Vite plugin (`plugblend()`) enabling `.blend` asset imports, ES-module Web Worker bundling (`optimizeDeps.exclude`), and live `Ctrl+S` `.blend` hot-reloading.
 - `plugblend/client` — Ambient TypeScript declarations (`/// <reference types="plugblend/client" />`) for `*.blend` and `*.blend?url`.
-- `plugblend/performance` — `PerformanceManager`, `RenderLoop`, `PerformanceHUD`, `ResourceTracker`.
-- `plugblend/controls` — `OrbitController`, `ResizeController`, `AnimationController`, `ScrollSyncController`, `ConstraintSolver`, `PhysicsController`.
+- `plugblend/performance` — `PerformanceManager`, `RenderLoop`, `PerformanceHUD`, `ResourceTracker`, `StreamingManager`.
+- `plugblend/controls` — `OrbitController`, `ResizeController`, `AnimationController`, `ScrollSyncController`, `ConstraintSolver`, `PhysicsController`, `FluidController`, `GeoNodesController`, `OceanController`, `ParticleController`.
 - `plugblend/extensions` — Typed plugin registries: `MaterialNodeTranslator`, `ModifierEvaluator`, `AnimationRigAdapter`, `WorldEnvironmentAdapter`, `GeometryNodeHook`.
 - `plugblend/worker` — Standalone bundled ES-module Web Worker (`dist/worker.js`).
 

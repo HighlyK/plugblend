@@ -125,12 +125,16 @@ export class ConstraintSolver {
       if (skipHeavyRigBoneConstraints && ir.ownerType === 'bone') continue;
       const owner =
         ir.ownerType === 'bone' && ir.ownerBoneName
-          ? findObjectByBlendName(root, ir.ownerBoneName)
+          ? findObjectByBlendName(root, ir.ownerObjectName)?.getObjectByName(ir.ownerBoneName) ??
+            findObjectByBlendName(root, ir.ownerBoneName)
           : findObjectByBlendName(root, ir.ownerObjectName);
       if (!owner) continue;
 
       let target: THREE.Object3D | null = null;
-      if (ir.subtarget) target = findObjectByBlendName(root, ir.subtarget);
+      if (ir.subtarget && ir.targetObjectName) {
+        target = findObjectByBlendName(root, ir.targetObjectName)?.getObjectByName(ir.subtarget) ?? null;
+      }
+      if (!target && ir.subtarget) target = findObjectByBlendName(root, ir.subtarget);
       if (!target && ir.targetObjectName) target = findObjectByBlendName(root, ir.targetObjectName);
 
       const curveEntry = ir.targetObjectName ? curvePaths.get(ir.targetObjectName) : undefined;
@@ -204,6 +208,9 @@ export class ConstraintSolver {
           break;
         case 'IK':
           if (target) this.solveCcdIk(owner, target, ir, inf);
+          break;
+        case 'SPLINE_IK':
+          if (item.curvePoints && item.curvePoints.length >= 2) this.solveSplineIk(item, ir, inf);
           break;
         default:
           break;
@@ -391,6 +398,47 @@ export class ConstraintSolver {
         link.quaternion.slerp(this.qB, weight);
         link.updateMatrixWorld(true);
       }
+    }
+  }
+
+  private solveSplineIk(
+    item: BoundConstraint,
+    ir: SerializedConstraint,
+    influence: number,
+  ): void {
+    const pts = item.curvePoints!;
+    const chainLen = Math.max(1, ir.chainLength ?? 4);
+    const chain: THREE.Object3D[] = [item.owner];
+    let cur = item.owner.parent;
+    while (cur && chain.length < chainLen && cur instanceof THREE.Bone) {
+      chain.push(cur);
+      cur = cur.parent;
+    }
+    chain.reverse(); // root-to-tip
+    const n = chain.length;
+    for (let i = 0; i < n; i++) {
+      const bone = chain[i];
+      const t0 = i / n;
+      const t1 = (i + 1) / n;
+      samplePolyline(pts, t0, item.closedCurve, this.vA, this.vB);
+      samplePolyline(pts, t1, item.closedCurve, this.vC, this.vD);
+      const localPos = this.vA.clone();
+      if (bone.parent) bone.parent.worldToLocal(localPos);
+      bone.position.lerp(localPos, influence);
+
+      const dir = this.vC.clone().sub(this.vA);
+      if (dir.lengthSq() > 1e-8) {
+        dir.normalize();
+        const boneY = new THREE.Vector3(0, 1, 0);
+        this.qA.setFromUnitVectors(boneY, dir);
+        if (bone.parent) {
+          bone.parent.getWorldQuaternion(this.qC);
+          this.qC.invert();
+          this.qA.premultiply(this.qC);
+        }
+        bone.quaternion.slerp(this.qA, influence);
+      }
+      bone.updateMatrixWorld(true);
     }
   }
 }

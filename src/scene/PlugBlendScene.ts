@@ -12,7 +12,9 @@ import { AnimationController, type PlayAnimationOptions } from '../controls/Anim
 import { ConstraintSolver } from '../controls/ConstraintSolver.js';
 import { FluidController } from '../controls/FluidController.js';
 import { GeoNodesController } from '../controls/GeoNodesController.js';
+import { OceanController } from '../controls/OceanController.js';
 import { OrbitController } from '../controls/OrbitController.js';
+import { ParticleController } from '../controls/ParticleController.js';
 import { PhysicsController } from '../controls/PhysicsController.js';
 import { ResizeController } from '../controls/ResizeController.js';
 import { ScrollSyncController, type ScrollSyncOptions } from '../controls/ScrollSyncController.js';
@@ -41,6 +43,7 @@ import { PerformanceManager } from '../performance/PerformanceManager.js';
 import { RenderLoop } from '../performance/RenderLoop.js';
 import { PostProcessingManager } from '../three/PostProcessingManager.js';
 import { buildThreeSceneFromParsed, type BuiltBlendScene } from '../three/SceneBuilder.js';
+import { VolumeRaymarchController } from '../three/VolumeRaymarcher.js';
 import {
   applyBlenderWorld,
   applyColorManagement,
@@ -229,6 +232,9 @@ export class PlugBlendScene {
   private animationController: AnimationController | null = null;
   private geoNodesController: GeoNodesController | null = null;
   private fluidController: FluidController | null = null;
+  private oceanController: OceanController | null = null;
+  private particleController: ParticleController | null = null;
+  private volumeController: VolumeRaymarchController | null = null;
   private constraintSolver: ConstraintSolver | null = null;
   private physicsController: PhysicsController | null = null;
   private scrollSyncController: ScrollSyncController | null = null;
@@ -1105,6 +1111,39 @@ export class PlugBlendScene {
       this.fluidController.animationsEnabled = this.features.isEnabled('animations');
     }
 
+    // Hydrate live Phillips-spectrum OceanModifierData surfaces
+    const oceanSurfaces = built.sceneDescriptor.oceanSurfaces ?? [];
+    if (oceanSurfaces.length > 0) {
+      this.oceanController = new OceanController(built.root, oceanSurfaces);
+      this.oceanController.enabled = this.features.isEnabled('physics');
+    }
+
+    // Hydrate WebGL2 3D Volumetric Raymarching domains (`VO` OpenVDB & Mantaflow GAS)
+    const sceneVolumes = built.sceneDescriptor.volumes ?? [];
+    if (sceneVolumes.length > 0) {
+      this.volumeController = new VolumeRaymarchController(built.root, sceneVolumes, this.assetTracker);
+    }
+
+    // Hydrate live GPU-instanced ballistic/gravity ParticleSystem emitters
+    const sceneEmitters = built.sceneDescriptor.particleEmitters ?? [];
+    if (sceneEmitters.length > 0) {
+      const meshesById = new Map(parsed.meshes.map((m) => [m.id, m]));
+      const materialsById = new Map(parsed.materials.map((m) => [m.id, m]));
+      const imagesById = new Map(parsed.images.map((i) => [i.id, i]));
+      this.particleController = await ParticleController.create({
+        root: built.root,
+        emitters: sceneEmitters,
+        meshesById,
+        materialsById,
+        imagesById,
+        geomOpt: built.geometryOptimizer,
+        matBuilder: built.materialBuilder,
+        tracker: this.assetTracker,
+        fps: built.sceneDescriptor.timeline.effectiveFps,
+      });
+      this.particleController.enabled = this.features.isEnabled('physics');
+    }
+
     // Attach any registered AnimationRigAdapter extension runtimes
     for (const adapter of this.extensions.getAnimationRigAdapters()) {
       const ctx = {
@@ -1210,6 +1249,9 @@ export class PlugBlendScene {
     this.geoNodesController = null;
     this.fluidController?.dispose();
     this.fluidController = null;
+    this.oceanController = null;
+    this.particleController = null;
+    this.volumeController = null;
     this.constraintSolver = null;
     this.physicsController = null;
     this.postProcessing?.dispose();
@@ -1280,6 +1322,12 @@ export class PlugBlendScene {
       if (this.fluidController) {
         this.fluidController.physicsEnabled = enabled;
       }
+      if (this.oceanController) {
+        this.oceanController.enabled = enabled;
+      }
+      if (this.particleController) {
+        this.particleController.enabled = enabled;
+      }
     });
 
     this.features.onFeature('orbitControls', (enabled) => {
@@ -1331,11 +1379,18 @@ export class PlugBlendScene {
 
     if (worldData && parsed && this.builtScene) {
       const imagesById = new Map(parsed.images.map((i) => [i.id, i]));
+      const hasExplicitSunLight = sceneLights.some((l) => l instanceof THREE.DirectionalLight);
       applyBlenderWorld(this.scene, this.renderer, worldData, imagesById, this.worldTracker, {
         colorManagement: this.builtScene.sceneDescriptor.colorManagement,
         extensions: this.extensions,
         warnings: parsed.warnings,
+        hasExplicitSunLight,
       });
+      if (worldData.environment.kind === 'sky') {
+        this.scene.backgroundIntensity = Math.max(0.28, Math.min(1.2, worldData.environment.strength * 2.2));
+      } else {
+        this.scene.backgroundIntensity = 1.0;
+      }
       if (!this.scene.environment && this.studioRig.envTexture) {
         this.scene.environment = this.studioRig.envTexture;
         this.scene.environmentIntensity = 0.35;
@@ -1416,6 +1471,18 @@ export class PlugBlendScene {
 
     if (this.fluidController) {
       this.fluidController.update(delta);
+    }
+
+    if (this.oceanController) {
+      this.oceanController.update(delta);
+    }
+
+    if (this.particleController) {
+      this.particleController.update(delta);
+    }
+
+    if (this.volumeController) {
+      this.volumeController.update(delta, this.activeCamera);
     }
 
     if (this.rigRuntimes.length > 0 && this.features.isEnabled('animations')) {

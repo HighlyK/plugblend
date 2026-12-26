@@ -258,6 +258,12 @@ export function extractMaterials(
       clearcoatFactor: 0,
       clearcoatRoughness: 0.03,
       specularFactor: 0.5,
+      subsurfaceWeight: 0,
+      subsurfaceScale: 0.05,
+      subsurfaceRadius: [1.0, 0.2, 0.1],
+      sheenWeight: 0,
+      sheenRoughness: 0.5,
+      volumeShader: null,
       baseColorTexture: null,
       baseColorTransform: null,
       normalTexture: null,
@@ -277,9 +283,9 @@ export function extractMaterials(
       const tree = parseNodeTree(file, ntAddr, ma.ownerAddress);
       if (tree) {
         result.nodeTypes = Array.from(new Set(tree.nodeTypes));
-        evaluateShaderTree(file, tree, images, result);
+        evaluateShaderTree(file, tree, images, result, null, undefined, warnings);
       }
-      if (includeProceduralShaders) {
+      if (includeProceduralShaders && result.baseColorFactor[3] > 0.001) {
         result.proceduralShader = serializeProceduralShaderTree(
           file,
           name,
@@ -323,6 +329,7 @@ function evaluateShaderTree(
   mat: BlendMaterialData,
   outerGroup: OuterGroupBinding | null = null,
   forcedEntryNodeAddr?: bigint,
+  _warnings?: BlendWarning[],
 ): void {
   const { nodes, linkByToSocket, ownerAddress } = tree;
 
@@ -344,9 +351,41 @@ function evaluateShaderTree(
 
     if (!activeOutput) return;
     const surfaceSock = findInput(activeOutput, ['Surface']);
-    if (!surfaceSock) return;
-    const surfaceLink = linkByToSocket.get(surfaceSock.address);
-    if (!surfaceLink) return;
+    const surfaceLink = surfaceSock ? linkByToSocket.get(surfaceSock.address) : undefined;
+    if (!surfaceLink) {
+      const volSock = findInput(activeOutput, ['Volume']);
+      const volLink = volSock ? linkByToSocket.get(volSock.address) : undefined;
+      if (volLink) {
+        const volNode = nodes.get(volLink.fromNode);
+        const colSock = volNode ? findInput(volNode, ['Color']) : null;
+        const densSock = volNode ? findInput(volNode, ['Density']) : null;
+        const anisoSock = volNode ? findInput(volNode, ['Anisotropy']) : null;
+        const emisStrSock = volNode ? findInput(volNode, ['Emission Strength']) : null;
+        const emisColSock = volNode ? findInput(volNode, ['Emission Color']) : null;
+        const bbIntSock = volNode ? findInput(volNode, ['Blackbody Intensity']) : null;
+        const bbTintSock = volNode ? findInput(volNode, ['Blackbody Tint']) : null;
+        const tempSock = volNode ? findInput(volNode, ['Temperature']) : null;
+
+        const c = colSock?.defaultColor ?? [0.68, 0.65, 0.6, 1.0];
+        const ec = emisColSock?.defaultColor ?? [1.0, 0.45, 0.12, 1.0];
+        const bt = bbTintSock?.defaultColor ?? [1.0, 0.85, 0.6, 1.0];
+
+        mat.volumeShader = {
+          nodeType: volNode?.idname ?? 'ShaderNodeVolumePrincipled',
+          density: Math.max(0.02, densSock?.defaultFloat ?? 1.0),
+          color: [clamp01(c[0]), clamp01(c[1]), clamp01(c[2])],
+          anisotropy: Math.max(-0.9, Math.min(0.9, anisoSock?.defaultFloat ?? 0.2)),
+          emissionStrength: Math.max(0, emisStrSock?.defaultFloat ?? 0),
+          emissionColor: [clamp01(ec[0]), clamp01(ec[1]), clamp01(ec[2])],
+          blackbodyIntensity: Math.max(0, bbIntSock?.defaultFloat ?? 0),
+          blackbodyTint: [clamp01(bt[0]), clamp01(bt[1]), clamp01(bt[2])],
+          temperature: Math.max(100, tempSock?.defaultFloat ?? 1000),
+        };
+        mat.baseColorFactor = [0, 0, 0, 0];
+        mat.alphaMode = 'BLEND';
+      }
+      return;
+    }
     startNodeAddr = surfaceLink.fromNode;
   }
 
@@ -970,6 +1009,32 @@ function evaluateShaderTree(
       const spec = evalScalarSocket(findInput(node, ['Specular IOR Level', 'Specular']));
       if (spec.value !== null) {
         mat.specularFactor = clamp01(spec.value);
+      }
+
+      const sssWeight = evalScalarSocket(findInput(node, ['Subsurface Weight', 'Subsurface']));
+      if (sssWeight.value !== null && sssWeight.value > 0.001) {
+        mat.subsurfaceWeight = clamp01(sssWeight.value);
+      }
+      const sssScale = evalScalarSocket(findInput(node, ['Subsurface Scale']));
+      if (sssScale.value !== null && sssScale.value > 0) {
+        mat.subsurfaceScale = sssScale.value;
+      }
+      const sssRadSock = findInput(node, ['Subsurface Radius']);
+      if (sssRadSock?.defaultVector) {
+        mat.subsurfaceRadius = [
+          Math.max(0, sssRadSock.defaultVector[0]),
+          Math.max(0, sssRadSock.defaultVector[1]),
+          Math.max(0, sssRadSock.defaultVector[2]),
+        ];
+      }
+
+      const sheen = evalScalarSocket(findInput(node, ['Sheen Weight', 'Sheen']));
+      if (sheen.value !== null && sheen.value > 0.001) {
+        mat.sheenWeight = clamp01(sheen.value);
+      }
+      const sheenRough = evalScalarSocket(findInput(node, ['Sheen Roughness']));
+      if (sheenRough.value !== null) {
+        mat.sheenRoughness = clamp01(sheenRough.value);
       }
 
       const normal = evalNormalSocket(findInput(node, ['Normal']));

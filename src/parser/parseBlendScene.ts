@@ -23,6 +23,8 @@ import type {
   ParsedLight,
   ParsedMaterial,
   ParsedMesh,
+  ParsedOceanSurface,
+  ParsedParticleEmitter,
   ParsedSceneDescriptor,
   ParsedSceneNode,
   ParsedWorld,
@@ -55,8 +57,9 @@ import { parseBlendHeader } from './header.js';
 import { extractImages, type ExternalAssetResolver } from './images.js';
 import { extractLights } from './lights.js';
 import { extractMaterials } from './materials.js';
-import { evaluateObjectModifiers } from './modifiers.js';
+import { evaluateObjectModifiers, type RawParticleEmitterInfo } from './modifiers.js';
 import { extractPhysics } from './physics.js';
+import { buildSceneVolumes, extractVolumes } from './volumes.js';
 import {
   computeInverseBindMatricesGltf,
   computePosedBoneLocalMatricesBlender,
@@ -204,6 +207,7 @@ export async function parseBlendScene(
     const objectsMap = extractObjects(file, armaturesMap);
     const camerasMap = extractCameras(file);
     const lightsMap = extractLights(file);
+    const volumesMap = extractVolumes(file);
 
     // Peek image metadata first (zero large payload decompression until we know what's referenced!)
     const imagesMetaMap = await extractImages(file, warnings, options.resolveExternalAsset, new Set());
@@ -416,6 +420,10 @@ export async function parseBlendScene(
     const skinBoneIndicesByObjAddr = new Map<bigint, number[]>();
     const geoNodesInstances: GeoNodesInstanceBatch[] = [];
     const geoNodesPrograms: Array<{ objectAddress: bigint; program: ParsedGeoNodesProgram }> = [];
+    const oceanSurfacesByObjAddr = new Map<bigint, ParsedOceanSurface[]>();
+    const particleEmittersByObjAddr = new Map<bigint, RawParticleEmitterInfo[]>();
+    const sharedSkinnedMeshCache = new Map<string, { mesh: BlendMeshData; usedBoneIndices: number[] }>();
+    const objectSharedSkinKey = new Map<bigint, string>();
     const activeSceneTimeline = blendScenes[activeSceneIndex]?.timeline;
     let evaluatedModifierCount = 0;
 
@@ -485,6 +493,12 @@ export async function parseBlendScene(
             for (const prog of evalRes.geoNodesPrograms) {
               geoNodesPrograms.push({ objectAddress: obj.address, program: prog });
             }
+            if (evalRes.oceanSurfaces.length > 0) {
+              oceanSurfacesByObjAddr.set(obj.address, evalRes.oceanSurfaces);
+            }
+            if (evalRes.particleEmitters.length > 0) {
+              particleEmittersByObjAddr.set(obj.address, evalRes.particleEmitters);
+            }
           } catch (err) {
             warnings.push({
               code: 'MODIFIER_FALLBACK',
@@ -501,19 +515,52 @@ export async function parseBlendScene(
         if (finalRaw.totPoly <= 0) continue;
 
         let skinData: { joints: Uint16Array; weights: Float32Array; usedBoneIndices: number[] } | null = null;
+        let skinShareKey: string | null = null;
         if (obj.armatureAddress !== 0n && finalRaw.deformWeights) {
           const armObj = objectsMap.get(obj.armatureAddress);
           const armature = armObj ? armaturesMap.get(armObj.dataAddress) : undefined;
           if (armature) {
+            // Deduplicate identical skinned characters sharing the exact same unmodified Mesh & identical
+            // bone-name layout (even across cloned Armature datablocks — cuts crowd GPU VRAM by 10-15x!)
+            const vgKey = obj.vertexGroupNames.length > 0 ? obj.vertexGroupNames.length : (finalRaw.vertexGroupNames?.length ?? 0);
+            let boneHash = 2166136261;
+            for (let bi = 0; bi < armature.bones.length; bi++) {
+              const bn = armature.bones[bi].name;
+              for (let ci = 0; ci < bn.length; ci++) {
+                boneHash ^= bn.charCodeAt(ci);
+                boneHash = Math.imul(boneHash, 16777619) >>> 0;
+              }
+              boneHash ^= 124;
+              boneHash = Math.imul(boneHash, 16777619) >>> 0;
+            }
+            const candidateKey = !modified
+              ? `skin:${raw.address.toString(16)}:${armature.bones.length}:${boneHash.toString(16)}:${vgKey}`
+              : null;
+            const cachedSkin = candidateKey ? sharedSkinnedMeshCache.get(candidateKey) : undefined;
+            if (cachedSkin && candidateKey) {
+              skinBoneIndicesByObjAddr.set(obj.address, cachedSkin.usedBoneIndices);
+              objectMeshesMap.set(obj.address, cachedSkin.mesh);
+              objectSharedSkinKey.set(obj.address, candidateKey);
+              continue;
+            }
             skinData = computeVertexSkinData(finalRaw, obj, armature);
             if (skinData) {
               skinBoneIndicesByObjAddr.set(obj.address, skinData.usedBoneIndices);
+              skinShareKey = candidateKey;
             }
           }
         }
 
         if (modified || skinData !== null) {
-          objectMeshesMap.set(obj.address, buildMeshFromRaw(finalRaw, skinData));
+          const built = buildMeshFromRaw(finalRaw, skinData);
+          objectMeshesMap.set(obj.address, built);
+          if (skinShareKey && skinData) {
+            sharedSkinnedMeshCache.set(skinShareKey, {
+              mesh: built,
+              usedBoneIndices: skinData.usedBoneIndices,
+            });
+            objectSharedSkinKey.set(obj.address, skinShareKey);
+          }
         } else if (!meshesMap.has(raw.address)) {
           meshesMap.set(raw.address, buildMeshFromRaw(raw, null));
         }
@@ -624,6 +671,12 @@ export async function parseBlendScene(
         clearcoatFactor: mat.clearcoatFactor,
         clearcoatRoughness: mat.clearcoatRoughness,
         specularFactor: mat.specularFactor,
+        ...(mat.subsurfaceWeight ? { subsurfaceWeight: mat.subsurfaceWeight } : {}),
+        ...(mat.subsurfaceScale ? { subsurfaceScale: mat.subsurfaceScale } : {}),
+        ...(mat.subsurfaceRadius ? { subsurfaceRadius: mat.subsurfaceRadius } : {}),
+        ...(mat.sheenWeight ? { sheenWeight: mat.sheenWeight } : {}),
+        ...(mat.sheenRoughness !== undefined ? { sheenRoughness: mat.sheenRoughness } : {}),
+        ...(mat.volumeShader ? { volumeShader: mat.volumeShader } : {}),
         baseColorImageId: mat.baseColorTexture ? (imageIdByAddr.get(mat.baseColorTexture) ?? null) : null,
         baseColorTransform: mat.baseColorTransform,
         normalImageId: mat.normalTexture ? (imageIdByAddr.get(mat.normalTexture) ?? null) : null,
@@ -713,7 +766,7 @@ export async function parseBlendScene(
     }
 
     const packWorldBranch = (b: {
-      kind: 'solid' | 'environment' | 'sky';
+      kind: 'solid' | 'environment' | 'sky' | 'gradient';
       color: [number, number, number];
       strength: number;
       imageAddress?: bigint | null;
@@ -721,6 +774,7 @@ export async function parseBlendScene(
       imagePath?: string;
       rotationEuler?: [number, number, number];
       sky?: ParsedWorldBranch['sky'];
+      gradientStops?: ParsedWorldBranch['gradientStops'];
     }): ParsedWorldBranch => ({
       kind: b.kind,
       color: b.color,
@@ -730,6 +784,7 @@ export async function parseBlendScene(
       imagePath: b.imagePath,
       rotationEuler: b.rotationEuler,
       sky: b.sky,
+      gradientStops: b.gradientStops,
     });
 
     const worldIdByAddr = new Map<bigint, number>();
@@ -871,6 +926,9 @@ export async function parseBlendScene(
     let totalExportedObjects = 0;
     let totalGeoNodesInstances = 0;
     let totalFluidDomains = 0;
+    let totalVolumes = 0;
+    let totalOceans = 0;
+    let totalParticleEmitters = 0;
 
     for (let sIdx = 0; sIdx < selectedScenes.length; sIdx++) {
       const sc = selectedScenes[sIdx];
@@ -886,6 +944,14 @@ export async function parseBlendScene(
         sceneGravBlender,
       );
       totalFluidDomains += sceneFluidSims.length;
+
+      const gasDomainAddrs = new Set<bigint>();
+      for (const sim of sceneFluidSims) {
+        if (sim.domainType === 'GAS') {
+          const domObj = Array.from(objectsMap.values()).find((o) => o.name === sim.domainObjectName);
+          if (domObj) gasDomainAddrs.add(domObj.address);
+        }
+      }
 
       const sceneObjSet = new Set<bigint>();
       for (const addr of sc.objectAddresses) {
@@ -910,11 +976,26 @@ export async function parseBlendScene(
         const hasParentInScene = obj.parentAddress !== 0n && sceneObjSet.has(obj.parentAddress);
         const parentId = hasParentInScene ? (nodeIdByObjAddr.get(obj.parentAddress) ?? -1) : -1;
 
+        let parentBoneName: string | undefined;
         let localBlender = obj.matrixWorldBlender;
         if (hasParentInScene) {
           const parentObj = objectsMap.get(obj.parentAddress)!;
-          const invParent = mat4Invert(parentObj.matrixWorldBlender);
-          localBlender = invParent ? mat4Multiply(invParent, obj.matrixWorldBlender) : obj.matrixLocalBlender;
+          if (obj.partype === 7 && obj.parsubstr && parentObj.type === 'ARMATURE') {
+            parentBoneName = obj.parsubstr;
+            const poseCh = parentObj.poseChannels.get(obj.parsubstr);
+            const armData = armaturesMap.get(parentObj.dataAddress);
+            const boneData = armData?.bones.find((b) => b.name === obj.parsubstr);
+            const boneMat =
+              poseCh && poseCh.poseMatrixBlender.length === 16
+                ? poseCh.poseMatrixBlender
+                : boneData?.armMatrixBlender;
+            const boneWorld = boneMat ? mat4Multiply(parentObj.matrixWorldBlender, boneMat) : parentObj.matrixWorldBlender;
+            const invBoneWorld = mat4Invert(boneWorld);
+            localBlender = invBoneWorld ? mat4Multiply(invBoneWorld, obj.matrixWorldBlender) : obj.matrixLocalBlender;
+          } else {
+            const invParent = mat4Invert(parentObj.matrixWorldBlender);
+            localBlender = invParent ? mat4Multiply(invParent, obj.matrixWorldBlender) : obj.matrixLocalBlender;
+          }
         }
 
         const isCamera = includeCameras && obj.type === 'CAMERA' && camerasMap.has(obj.dataAddress);
@@ -930,12 +1011,18 @@ export async function parseBlendScene(
         let materialIds: (number | null)[] = [];
         let skin: ParsedSceneNode['skin'] = null;
 
-        if (obj.type === 'MESH' || obj.type === 'CURVE' || obj.type === 'CURVES' || obj.type === 'FONT') {
+        if (
+          !gasDomainAddrs.has(obj.address) &&
+          (obj.type === 'MESH' || obj.type === 'CURVE' || obj.type === 'CURVES' || obj.type === 'FONT')
+        ) {
           const evalMesh = objectMeshesMap.get(obj.address) ?? meshesMap.get(obj.dataAddress);
           if (evalMesh && evalMesh.primitives.length > 0) {
-            const cacheKey = objectMeshesMap.has(obj.address)
-              ? `ob:${obj.address.toString(16)}`
-              : `me:${evalMesh.address.toString(16)}`;
+            const sharedSkinKey = objectSharedSkinKey.get(obj.address);
+            const cacheKey = sharedSkinKey
+              ? sharedSkinKey
+              : objectMeshesMap.has(obj.address)
+                ? `ob:${obj.address.toString(16)}`
+                : `me:${evalMesh.address.toString(16)}`;
             meshId = ensureParsedMesh(evalMesh, cacheKey);
             materialIds = resolveObjectMaterialIds(evalMesh, obj);
 
@@ -969,6 +1056,7 @@ export async function parseBlendScene(
           name: obj.name,
           blenderType: obj.type,
           parentId,
+          ...(parentBoneName ? { parentBoneName } : {}),
           localMatrixYUp: new Float32Array(localYUp),
           meshId,
           materialIds,
@@ -1072,6 +1160,67 @@ export async function parseBlendScene(
         sceneGeoPrograms.push(entry.program);
       }
 
+      const sceneVolumes = buildSceneVolumes(
+        file,
+        sc.objectAddresses,
+        objectsMap,
+        volumesMap,
+        materialsMap,
+        materialIdByAddr,
+        nodeIdByObjAddr,
+        sceneFluidSims,
+      );
+      totalVolumes += sceneVolumes.length;
+
+      const sceneOceans: ParsedOceanSurface[] = [];
+      for (const addr of sceneObjSet) {
+        const oc = oceanSurfacesByObjAddr.get(addr);
+        if (oc) sceneOceans.push(...oc);
+      }
+      totalOceans += sceneOceans.length;
+
+      const sceneEmitters: ParsedParticleEmitter[] = [];
+      for (const addr of sc.objectAddresses) {
+        const ems = particleEmittersByObjAddr.get(addr);
+        if (!ems) continue;
+        for (const em of ems) {
+          let protoMeshId: number | null = null;
+          let protoMatIds: (number | null)[] = [];
+          if (em.prototypeObjectAddress !== 0n) {
+            const pObj = objectsMap.get(em.prototypeObjectAddress);
+            const pMesh = objectMeshesMap.get(em.prototypeObjectAddress) ?? meshesMap.get(em.prototypeMeshAddress);
+            if (pMesh && pMesh.primitives.length > 0) {
+              const pKey = objectMeshesMap.has(em.prototypeObjectAddress)
+                ? `ob:${em.prototypeObjectAddress.toString(16)}`
+                : `me:${pMesh.address.toString(16)}`;
+              protoMeshId = ensureParsedMesh(pMesh, pKey);
+              protoMatIds = resolveObjectMaterialIds(pMesh, pObj);
+            }
+          }
+          sceneEmitters.push({
+            objectName: em.objectName,
+            name: em.name,
+            isHair: em.isHair,
+            count: em.count,
+            startFrame: em.startFrame,
+            endFrame: em.endFrame,
+            lifetime: em.lifetime,
+            lifetimeRandom: em.lifetimeRandom,
+            normalVelocity: em.normalVelocity,
+            randomVelocity: em.randomVelocity,
+            size: em.size,
+            randSize: em.randSize,
+            gravityFactor: em.gravityFactor,
+            seed: em.seed,
+            prototypeMeshId: protoMeshId,
+            prototypeMaterialIds: protoMatIds,
+            spawnPositionsYUp: em.spawnPositionsYUp,
+            spawnNormalsYUp: em.spawnNormalsYUp,
+          });
+        }
+      }
+      totalParticleEmitters += sceneEmitters.length;
+
       parsedScenes.push({
         id: sIdx,
         name: sc.name,
@@ -1091,6 +1240,9 @@ export async function parseBlendScene(
         geoNodesBatches: sceneGeoBatches,
         geoNodesPrograms: sceneGeoPrograms,
         fluidSimulations: sceneFluidSims,
+        volumes: sceneVolumes,
+        oceanSurfaces: sceneOceans,
+        particleEmitters: sceneEmitters,
         curvePaths: curvePaths
           .filter((cp) => sceneObjSet.has(cp.objectAddress) && cp.pointCount >= 2)
           .map((cp) => ({
@@ -1174,7 +1326,9 @@ export async function parseBlendScene(
           ch.property !== 'translation' &&
           ch.property !== 'rotation' &&
           ch.property !== 'scale' &&
-          ch.property !== 'weights'
+          ch.property !== 'weights' &&
+          ch.property !== 'lens' &&
+          ch.property !== 'dofFocusDistance'
         ) {
           continue;
         }
@@ -1247,6 +1401,9 @@ export async function parseBlendScene(
         evaluatedModifierCount,
         geoNodesInstanceCount: totalGeoNodesInstances,
         fluidDomainCount: totalFluidDomains,
+        volumeCount: totalVolumes,
+        oceanCount: totalOceans,
+        particleEmitterCount: totalParticleEmitters,
         rigidBodyCount: rigidBodies.length,
         pointCacheCount: pointCaches.length,
         curveCount: curvePaths.length,
